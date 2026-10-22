@@ -27,9 +27,6 @@ RUN chmod +x "/app/azurelustreplugin" \
   && chmod +x "/app/start.sh" \
   && chmod +x "/app/readinessProbe.sh"
 
-# Prefer the Ubuntu CDN; keep the Azure mirror as a lower-priority apt fallback.
-RUN /app/useAzureAptMirror.sh
-
 RUN apt-get update && \
   apt-get upgrade -y && \
   DEBIAN_FRONTEND=noninteractive apt-get install -y \

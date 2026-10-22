@@ -19,23 +19,6 @@
 #   $1 is the path to the CSI driver.
 #
 
-set -o xtrace
-set -o errexit
-set -o pipefail
-set -o nounset
-
-# Exit promptly if terminated during startup (package install, CA-trust refresh,
-# module load) before the loader installs its module-unloading handler further
-# down. As PID 1 the shell gets no default SIGTERM action, so without a handler
-# the kubelet's SIGTERM is ignored until the grace period expires and a SIGKILL
-# lands. Nothing is loaded to clean up this early, so just exit; the loader role
-# upgrades this to a teardown handler once it owns loaded modules. NOTE: bash
-# runs a trap only after the current foreground command returns, so a signal
-# arriving deep inside a single long-running install command still waits for
-# that command to finish; this handler bounds the delay for the gaps between
-# install steps and the retry backoff sleeps.
-trap 'echo "$(date -u) Termination signal received during startup; exiting."; exit 0' TERM INT
-
 # add_net_interfaces discovers the host ethernet interfaces and adds any that
 # are missing from the LNet tcp network. Pass "quiet" to suppress the per-cycle
 # diagnostics (route table, per-interface decisions, "already added") for the
@@ -376,13 +359,9 @@ function setup_pmc_repo_ubuntu() {
     ARCH="arm64"
   fi
 
-  # Prefer the Ubuntu CDN; keep the Azure mirror as a lower-priority apt fallback.
-  /app/useAzureAptMirror.sh
-
   echo "$(date -u) Adding Microsoft package repository for Lustre client modules, architecture=${ARCH}."
-  curl -sL https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor | tee /etc/apt/trusted.gpg.d/microsoft.gpg > /dev/null
+  curl -fsSL --connect-timeout 5 --max-time 30 https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor | tee /etc/apt/trusted.gpg.d/microsoft.gpg > /dev/null
   echo "deb [arch=${ARCH}] https://packages.microsoft.com/repos/amlfs-${osReleaseCodeName}/ ${osReleaseCodeName} main" | tee /etc/apt/sources.list.d/amlfs.list
-  apt-get update
 }
 
 # ---- package install (per OS) ----
@@ -435,7 +414,7 @@ function install_pkg() {
   else
     # grub issue
     # https://stackoverflow.com/questions/40748363/virtual-machine-apt-get-grub-issue/40751712
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o DPkg::options::="--force-confdef" -o DPkg::options::="--force-confold" "$@"
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-download --no-install-recommends -o DPkg::options::="--force-confdef" -o DPkg::options::="--force-confold" "$@"
   fi
 }
 
@@ -478,18 +457,29 @@ function evict_old_lustre() {
   fi
 }
 
-# retry_install runs an install command with bounded retries and exponential
-# backoff. On each failure it invokes the named on-failure hook (if any) before
-# retrying. Returns non-zero if all attempts fail.
+# retry_install downloads Ubuntu packages before entering dpkg. Network failures
+# must not invoke the module-removal hook; only installation failures do.
 #   $1     - name of on-failure hook function, or "" for none
-#   $2...  - install command and arguments
+#   $2...  - packages to install
 function retry_install() {
   local on_failure="$1"
   shift
   local tries=3
   local sleep_before_retry=15
+  local acquisition_deadline=$((SECONDS + 480)) remaining
   while [[ tries -gt 0 ]]; do
-    if "$@"; then
+    if [[ "${osFamily}" == "ubuntu" ]]; then
+      remaining=$((acquisition_deadline - SECONDS))
+      if ((remaining <= 0)); then
+        echo "$(date -u) Error: Ubuntu package acquisition exhausted its time budget."
+        return 1
+      fi
+      if ! /app/useAzureAptMirror.sh --download "${remaining}" "$@"; then
+        echo "$(date -u) Error downloading Lustre client packages; leaving installed packages and loaded modules unchanged."
+        return 1
+      fi
+    fi
+    if install_pkg "$@"; then
       return 0
     fi
     tries=$((tries - 1))
@@ -529,7 +519,7 @@ function install_lustre_client() {
   fi
 
   echo "$(date -u) Installing Lustre client packages for OS=${osFamily}, kernel=$(uname -r): ${spec[*]}"
-  if ! retry_install "${on_failure}" install_pkg "${spec[@]}"; then
+  if ! retry_install "${on_failure}" "${spec[@]}"; then
     echo "$(date -u) Error: Could not install necessary Lustre packages for: ${spec[*]}"
     echo "$(date -u) Note: the package manager cannot distinguish an unavailable package version from an unreachable package repository -- a 'package not found' above can mean either. Check connectivity to packages.microsoft.com before concluding the version is wrong."
     return 1
@@ -591,27 +581,40 @@ function run_controller() {
   exec_csi_driver "$@"
 }
 
-# ---- dispatch ----
+function main() {
+  set -o xtrace
+  set -o errexit
+  set -o pipefail
+  set -o nounset
 
-detect_os_family
+  # PID 1 needs an explicit startup termination handler. The loader replaces it
+  # with module teardown only after installation, when it owns those modules.
+  # Bash defers this trap until a foreground install command returns.
+  trap 'echo "$(date -u) Termination signal received during startup; exiting."; exit 0' TERM INT
 
-update_ca_trust
+  detect_os_family
+  update_ca_trust
 
-# RECONCILE_INTERVAL_SECONDS controls how often the loader sidecar re-checks
-# and re-applies LNet configuration. Overridable via env for testing.
-RECONCILE_INTERVAL_SECONDS="${AZURELUSTRE_CSI_LNET_RECONCILE_INTERVAL:-30}"
+  # RECONCILE_INTERVAL_SECONDS controls how often the loader sidecar re-checks
+  # and re-applies LNet configuration. Overridable via env for testing.
+  RECONCILE_INTERVAL_SECONDS="${AZURELUSTRE_CSI_LNET_RECONCILE_INTERVAL:-30}"
 
-# Role is REQUIRED; an unset or unknown value is a deployment error, not a silent
-# no-op. See run_loader / run_driver / run_controller for what each one does.
-role="${AZURELUSTRE_CSI_ROLE:-}"
-echo "role: ${role:-<unset>}"
-echo "$(date -u) Command line arguments: $*"
-case "${role}" in
-  loader)     run_loader ;;
-  driver)     run_driver "$@" ;;
-  controller) run_controller "$@" ;;
-  *)
-    echo "$(date -u) Error: AZURELUSTRE_CSI_ROLE must be one of loader, driver, controller (got '${role}')."
-    exit 1
-    ;;
-esac
+  # Role is REQUIRED; an unset or unknown value is a deployment error, not a silent
+  # no-op. See run_loader / run_driver / run_controller for what each one does.
+  role="${AZURELUSTRE_CSI_ROLE:-}"
+  echo "role: ${role:-<unset>}"
+  echo "$(date -u) Command line arguments: $*"
+  case "${role}" in
+    loader)     run_loader ;;
+    driver)     run_driver "$@" ;;
+    controller) run_controller "$@" ;;
+    *)
+      echo "$(date -u) Error: AZURELUSTRE_CSI_ROLE must be one of loader, driver, controller (got '${role}')."
+      exit 1
+      ;;
+  esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

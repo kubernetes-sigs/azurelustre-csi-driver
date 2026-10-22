@@ -107,6 +107,10 @@ sanity-test: azurelustre
 sanity-test-local:
 	go test -v -timeout=30m ./test/sanity_local -ginkgo.skip="should fail when requesting to create a volume with already existing name and different capacity|should fail when the requested volume does not exist|should fail when volume with single node single writer access mode is already mounted at a different target path"
 
+.PHONY: test-ubuntu-mirror-images
+test-ubuntu-mirror-images:
+	bash test/ubuntu-mirror-image.sh $(addprefix $(IMAGE_TAG)-,$(filter jammy noble,$(FLAVORS)))
+
 .PHONY: e2e-test
 e2e-test:
 	if [ ! -z "$(EXTERNAL_E2E_TEST_AZURELUSTRE)" ]; then \

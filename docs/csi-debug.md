@@ -116,6 +116,60 @@ Look for:
 - `WARNING: Lustre kernel modules could not be unloaded and remain loaded on this node` — logged by a *terminating* pod; see [Teardown behavior](#teardown-behavior-sigterm-and-termination)
 - `Error: Could not install necessary Lustre packages` followed by `Note: the package manager cannot distinguish…` — the install failed; the note explains why "package not found" is ambiguous
 
+### Slow Ubuntu package downloads during startup
+
+Both `lustre-loader` and `azurelustre` acquire and install packages during startup.
+The node pods use `hostNetwork: true` and `dnsPolicy: Default`, so downloads use
+the node's network and resolver, not cluster DNS. Their APT configuration, package
+databases and caches are separate container filesystems, not host directories.
+Image builds use the base image's Ubuntu sources without running the mirror
+selector; mirror configuration and selection happen only at container startup.
+
+Each Ubuntu node container tries Azure first, then the appropriate Canonical hostname:
+
+| Source | First choice | Fallback |
+| --- | --- | --- |
+| amd64 archive | `azure.archive.ubuntu.com` | `archive.ubuntu.com` |
+| amd64 security | `azure.archive.ubuntu.com` | `security.ubuntu.com` |
+| arm64 ports, including security | `azure.ports.ubuntu.com` | `ports.ubuntu.com` |
+
+The picker requests 1 MiB of the repository index with curl. It uses the first
+mirror that delivers the full range within eight seconds. On the first attempt,
+if neither mirror passes the probe, APT still tries Azure. The driver writes
+the selected URLs into its Ubuntu archive and security entries. APT verifies
+repository signatures and package
+checksums as usual. Keep additional repositories in their own APT source files,
+as the driver does for Microsoft's Lustre packages.
+
+Each attempt runs `apt-get update`, then downloads packages without installing
+them. If APT fails to refresh the indexes or download a package and time remains,
+the next attempt tries the other mirror for each source, even if its probe fails.
+On amd64 this switches archive and security together; it does not try every
+possible combination.
+
+On Ubuntu, `lustre-loader` and `azurelustre` each have an eight-minute
+acquisition budget, not a deadline for the whole pod. Each container fetches the
+Microsoft signing key before starting its timer. If that fetch fails, check node connectivity
+to `packages.microsoft.com`. Switching Ubuntu mirrors cannot repair blocked
+egress or a Microsoft repo failure.
+
+Acquisition retries have no attempt cap or added pause. Time spent on
+intervening install attempts counts toward the budget. Metadata
+updates are limited to 60 seconds and downloads to 150 seconds, clipped to the
+remaining budget, with a five-second termination grace. Installation is
+separate: it uses cached packages and is not killed by the download deadline.
+If downloading fails, the loader stops that startup attempt without invoking
+package removal or module unloading.
+
+Check both containers' logs for `Selected Ubuntu mirror`, throughput warnings,
+and bounded acquisition errors. A loader reporting `LNet not available or not
+configured` may simply still be installing packages. Kubernetes probes are not
+the acquisition deadline: the loader checks LNet health, and existing host modules
+can satisfy those checks before an installation retry finishes. A failing startup
+probe can restart a container after about ten minutes; increasing that allowance
+alone does not correct a slow mirror. Package installation must still succeed before
+the loader starts LNet or the driver serves its CSI socket.
+
 ### Driver container not Ready (socket not serving)
 
 **Symptoms:**
@@ -151,10 +205,11 @@ kubectl exec -n kube-system <pod-name> -c azurelustre -- test -S /csi/csi.sock
 kubectl exec -n kube-system <pod-name> -c azurelustre -- sh -c 'command -v mount.lustre lnetctl'
 ```
 
-If the install failed, the driver logs show the `tdnf`/`apt-get` error followed
-by `Error: Could not install necessary Lustre packages`. Common causes: the node
-cannot reach the package feed, or the requested Lustre version
-(`LUSTRE_VERSION` / `CLIENT_SHA_SUFFIX`) does not exist for the node kernel.
+If `azurelustre` reports `Error: Could not install necessary Lustre packages`,
+look for the preceding `tdnf` or `apt-get` error. Check that the node can reach
+the package feed and that the requested userspace package version
+(`LUSTRE_VERSION` / `CLIENT_SHA_SUFFIX`) exists. For a missing package matching
+the running kernel, check the `lustre-loader` logs.
 
 > [!NOTE]
 > Kernel modules are **not** installed by the driver container — the

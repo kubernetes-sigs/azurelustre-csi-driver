@@ -161,6 +161,25 @@ ceiling. CI still checks every candidate. This policy does not change the GitHub
 Actions configuration or security-update behavior; the non-default target branch
 scopes these settings to routine version updates.
 
+### Ubuntu mirror startup tests
+
+`go test ./pkg/azurelustreplugin -run '^TestMirrorSelectionHTTP$'` uses real
+curl on loopback to check range responses and skipping a previously failed
+mirror. [verify-ubuntu-mirror-budget.sh](../hack/verify-ubuntu-mirror-budget.sh)
+tests the acquisition deadlines directly in Bash as part of `make verify`.
+The Linux probe test uses `/bin/bash` and looks for curl and GNU `timeout` in
+`/usr/bin` and `/bin`. Neither check needs Docker, APT, or a public mirror.
+
+After `make container`, run `make test-ubuntu-mirror-images` (also run by Linux
+CI). With networking disabled, the check uses `apt-get --print-uris update` to
+verify the Ubuntu and third-party source URLs. It also runs `--download` with
+real APT and no remote indexes: a one-time update failure must switch mirrors
+and recover with two already-installed packages. A missing second package must
+trigger a retry on the alternate and fail when the budget expires. Neither
+case downloads or installs a `.deb`.
+See [Ubuntu startup diagnostics](csi-debug.md#slow-ubuntu-package-downloads-during-startup)
+for the selection and retry policy.
+
 ### Verify Helm chart source changes
 
 The repository stores one unpackaged chart source at
