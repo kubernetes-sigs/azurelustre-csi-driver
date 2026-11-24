@@ -55,6 +55,7 @@ const (
 	nodeSecurityWithdrawn           = "Withdrawn"
 	nodeReadyForNewMounts           = "ReadyForNewMounts"
 	nodeStatusUIDKey                = "nodeUID"
+	nodeMetadataKey                 = "metadata"
 )
 
 var nodeStatusGVR = schema.GroupVersionResource{
@@ -1017,7 +1018,7 @@ func (d *Driver) writeNodeStatusOnce(ctx context.Context, status computedNodeSta
 		object, err = resource.Create(ctx, &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "azurelustre.csi.azure.com/v1alpha1",
 			"kind":       "AzureLustreNodeStatus",
-			"metadata": map[string]any{
+			nodeMetadataKey: map[string]any{
 				"name":      status.nodeName,
 				"namespace": d.podNamespace,
 			},
