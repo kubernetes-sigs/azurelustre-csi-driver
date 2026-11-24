@@ -26,6 +26,10 @@ set -euo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/startupState.sh"
 
 if [[ -n "${AZURELUSTRE_NODE_STARTUP_DIR:-}" ]]; then
+    if [[ "${1:-}" != --runtime && -e "${AZURELUSTRE_NODE_STARTUP_DIR}/activation-intent.json" ]]; then
+        echo "Lustre client activation is in progress"
+        exit 1
+    fi
     if [[ "${AZURELUSTRE_CSI_ROLE:-}" == driver ]]; then
         # The driver-owned worker checks runtime first, then publishes this
         # marker. Kubelet checks must wait for that handoff, not just packages.

@@ -44,6 +44,7 @@ var (
 	removeNotReadyTaint          = flag.Bool("remove-not-ready-taint", true, "remove NotReady taint from node when node is ready")
 	preDeleteCheckFunc           = azurelustre.CheckPersistentVolumesBeforeUninstall
 	statusControllerOnly         = flag.Bool("status-controller-only", false, "run only the Azure Lustre node status controller")
+	nodeClientLoader             = flag.Bool("node-client-loader", false, "run the credential-free coordinated node client loader")
 
 	errDriverInitFailed       = errors.New("failed to initialize Azure Lustre CSI driver")
 	errDriverRunReturnedEarly = errors.New("driver.Run returned unexpectedly")
@@ -78,6 +79,9 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if *nodeClientLoader {
+		return azurelustre.RunNodeClientLoader(ctx)
+	}
 	return handle(ctx)
 }
 

@@ -160,8 +160,9 @@ run_supervised_apt_scenario driver-utils true 0 0 1 true
 run_supervised_apt_scenario driver-utils true 1 0 1 true
 run_supervised_apt_scenario driver-utils true 1 42 1 true
 run_supervised_apt_scenario driver-utils false 0 0 0 true
-run_supervised_apt_scenario driver true 0 0 0 false
-run_supervised_apt_scenario loader true 0 0 0 false
+run_supervised_apt_scenario driver true 0 0 0 true
+run_supervised_apt_scenario loader true 0 0 0 true
+run_supervised_apt_scenario loader-bootstrap true 1 0 1 true
 
 function run_loader_termination_scenario() (
   local signal="$1"
@@ -281,6 +282,16 @@ function run_startup_probe_scenario() (
   if loader_startup_ready 2>/dev/null; then fail "loader restart inherited stale readiness"; fi
   printf '%s 1\n' "${LOADER_STARTUP_RECORD% *}" > "${startup_fixture}/loader-started"
   if loader_startup_live 2>/dev/null; then fail "stalled setup exceeded its ten-minute allowance"; fi
+  local old_record
+  old_record=$(cat "${startup_fixture}/loader-started")
+  printf '%s %s\n' "${old_record}" "$(date +%s)" > "${startup_fixture}/loader-heartbeat"
+  loader_startup_live || fail "bounded activation heartbeat must survive deliberate module absence"
+  printf '%s 1\n' "${old_record}" > "${startup_fixture}/loader-heartbeat"
+  if loader_startup_live 2>/dev/null; then fail "expired activation heartbeat remained live"; fi
+  printf '%s %s\n' "${old_record}" "$(date +%s)" > "${startup_fixture}/loader-heartbeat"
+  printf '%s other-generation 1\n' "$(startup_identity)" > "${startup_fixture}/loader-started"
+  if loader_startup_live 2>/dev/null; then fail "another loader generation inherited a heartbeat"; fi
+  rm "${startup_fixture}/loader-heartbeat"
   begin_loader_startup
   finish_loader_startup
 
@@ -319,6 +330,12 @@ function run_startup_probe_scenario() (
   printf '%s %s %064d %s\n' "$(startup_identity)" "$(wanted_module_version)" 0 "$(date +%s)" \
     > "${startup_fixture}/driver-ready"
   bash "${PKG_ROOT}/pkg/azurelustreplugin/readinessProbe.sh" >/dev/null
+  printf '{}\n' > "${startup_fixture}/activation-intent.json"
+  if bash "${PKG_ROOT}/pkg/azurelustreplugin/readinessProbe.sh" >/dev/null 2>&1; then
+    fail "activation intent did not gate ordinary readiness"
+  fi
+  bash "${PKG_ROOT}/pkg/azurelustreplugin/readinessProbe.sh" --runtime >/dev/null
+  rm "${startup_fixture}/activation-intent.json"
   clear_loader_startup
   bash "${PKG_ROOT}/pkg/azurelustreplugin/readinessProbe.sh" --runtime >/dev/null
   bash "${PKG_ROOT}/pkg/azurelustreplugin/readinessProbe.sh" >/dev/null
@@ -366,6 +383,7 @@ bash -c '
   function detect_os_family() { osFamily=ubuntu; }
   function update_ca_trust() { :; }
   function install_lustre_client() { return 42; }
+  function run_coordinated_loader() { return 42; }
   export AZURELUSTRE_NODE_STARTUP_DIR="$2" AZURELUSTRE_CSI_ROLE=loader
   export POD_UID=11111111-2222-4333-8444-555555555555
   export LUSTRE_VERSION=2.17.0 CLIENT_SHA_SUFFIX=24-gf517bc4

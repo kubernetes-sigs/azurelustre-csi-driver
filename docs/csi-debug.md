@@ -9,6 +9,64 @@ kubectl get pods,deployments,daemonsets -A -l app.kubernetes.io/name=azurelustre
 
 ---
 
+## Client activation and pausing workloads
+
+Client activation is automatic with cleanup-capable startup. A new node image
+first caches the desired client and kmod packages without replacing resident
+modules. The status controller then cordons up to the configured cluster-wide
+budget (default one node), allowing existing work to finish naturally. It does
+not evict Pods, force unmounts, or force module removal.
+
+Inspect the phase and its guidance:
+
+```sh
+kubectl get azurelustrenodestatuses -n kube-system \
+  -o custom-columns=NODE:.metadata.name,PHASE:.status.activation.phase,SOURCE:.status.activation.source,TARGET:.status.activation.target,MESSAGE:.status.activation.message
+kubectl get pods -A --field-selector spec.nodeName=<node-name> -o wide
+kubectl get node <node-name> -o jsonpath='{.metadata.annotations.azurelustre\.csi\.azure\.com/activation}'
+```
+
+In `Waiting`, let running jobs finish. If long-lived workloads prevent progress,
+coordinate an application maintenance window: pause job submission and scheduled
+jobs, record the existing replica counts or suspension settings, and gracefully
+stop only the selected applications. Preserve PVCs/PVs. Wait for kubelet/CSI
+unmounts; a completed job alone is not proof that its mounts have disappeared.
+Foreign Lustre mounts also block activation. Cordoning does not stop already
+bound Pods or DaemonSets, so CSI additionally serializes new mounts against the
+switch.
+
+The default wait is 30 minutes, with guidance logged every five minutes. If
+switching has not started, the request becomes `Deferred`, CSI removes only its
+own cordon, and retries after one hour. Workloads do not need to be forcibly
+stopped to satisfy that deadline.
+
+In `Switching`, keep the node cordoned and allow cleanup to continue. Readiness
+and new mounts are gated, but CSI's cleanup endpoint stays alive. Deliberate
+module absence is covered by a generation-bound loader heartbeat while bounded
+package and runtime operations execute. A timeout after this phase never
+automatically reopens scheduling.
+
+`Succeeded` means the target runtime is healthy and supported. `Recovered` means
+the controller accepted a healthy supported runtime after recovery; the message
+identifies whether the previous client was restored or a reboot interrupted the
+attempt. Restore your recorded workload settings after confirming runtime health.
+CSI does not remove a cordon that existed before its request.
+
+In `Failed`, leave the node cordoned. Inspect driver and loader logs and
+`.status.activation.message`. Recovery never reloads a withdrawn previous client.
+A completed failed transaction can be released after an operator restores a
+healthy, currently supported source or target runtime and new observations prove
+it. Pod replacement during switching loses the private transaction record; it
+does not authorize replay or uncordoning. A controlled reboot is a recovery
+option only after coordinating application shutdown and verifying that the new
+boot establishes a supported runtime.
+
+Do not delete the `azurelustre.csi.azure.com/activation` annotation or
+`azurelustre-node-activation-budget` Lease to reset a stuck attempt. The Lease
+lives beside the status-controller election lock, not the node-fact Leases.
+Missing or corrupt coordination state fails closed and needs investigation.
+Do not manually uncordon a switching or failed node to bypass the gate.
+
 ## Driver Readiness and Health Issues
 
 > **Node pod container model (read this first).** Each `csi-azurelustre-node`
@@ -72,8 +130,9 @@ and in the `azurelustre` container:
 - `Liveness: http-get http://:healthz/healthz`
 
 During initial setup, readiness can fail while CSI already serves cleanup.
-The loader's liveness check permits ten minutes of setup before restarting a
-stalled attempt. The driver's startup probe can fail until its CSI socket
+The loader's liveness check recognizes current worker heartbeats during bounded
+setup and activation, with a ten-minute initial allowance before a heartbeat is
+available. The driver's startup probe can fail until its CSI socket
 exists, and the registrar's startup probe may fail until its registration socket
 responds. The registrar's startup probe holds off liveness checks with a budget of
 about one minute. It does not extend the registrar's 30-second CSI connection

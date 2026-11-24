@@ -287,6 +287,8 @@ spec:
                   fieldPath: metadata.namespace
             - name: MOUNT_ADMISSION_POLICY_ENABLED
               value: "false"
+            - name: COMPATIBILITY_POLICY_CONFIGMAP
+              value: csi-azurelustre-compatibility-policy
           securityContext:
             privileged: true
           volumeMounts:

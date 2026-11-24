@@ -141,6 +141,7 @@ func (d *Driver) publishNodeFact(ctx context.Context) error {
 		}
 	}
 
+	d.addNodeActivationFacts(annotations)
 	now := metav1.NewMicroTime(time.Now().UTC())
 	holderIdentity := string(pod.UID)
 	leaseName := nodeFactLeaseName(d.NodeID, string(node.UID))

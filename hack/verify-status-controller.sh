@@ -68,7 +68,7 @@ yq 'select(.kind == "Role" and .metadata.name == "status-controller-election")' 
 assert_yaml "${election_ns}" '.metadata.namespace' "${FIXTURES}/election-role.yaml"
 assert_yaml create '.rules[0].verbs | join(",")' "${FIXTURES}/election-role.yaml"
 assert_yaml get,update '.rules[1].verbs | join(",")' "${FIXTURES}/election-role.yaml"
-assert_yaml azurelustre-node-status-controller '.rules[1].resourceNames | join(",")' "${FIXTURES}/election-role.yaml"
+assert_yaml azurelustre-node-status-controller,azurelustre-node-activation-budget '.rules[1].resourceNames | join(",")' "${FIXTURES}/election-role.yaml"
 assert_yaml 'leases' '.rules[0].resources | join(",")' "${FIXTURES}/election-role.yaml"
 assert_yaml 'leases' '.rules[1].resources | join(",")' "${FIXTURES}/election-role.yaml"
 assert_yaml 'get,list,watch' 'select(.kind == "Role" and .metadata.labels."app.kubernetes.io/component" == "status-controller") |
@@ -86,6 +86,30 @@ assert_yaml azurelustre-azurelustre-csi-driver-node-role 'select(.kind == "Clust
   .metadata.name' "${rendered}"
 assert_yaml "" 'select(.kind == "ClusterRole" and .metadata.name == "azurelustre-azurelustre-csi-driver-node-role") |
   .rules[] | select(.resources[] == "leases")' "${rendered}"
+
+assert_yaml get,list,watch,patch 'select(.kind == "ClusterRole" and .metadata.labels."app.kubernetes.io/component" == "status-controller") |
+  .rules[] | select(.resources[] == "nodes") | .verbs | join(",")' "${rendered}"
+assert_yaml azurelustre-azurelustre-csi-driver-compatibility-policy 'select(.kind == "Role" and .metadata.name == "azurelustre-azurelustre-csi-driver-node-status-role") |
+  .rules[] | select(.resources[] == "configmaps") | .resourceNames | join(",")' "${rendered}"
+assert_yaml get 'select(.kind == "Role" and .metadata.name == "azurelustre-azurelustre-csi-driver-node-status-role") |
+  .rules[] | select(.resources[] == "configmaps") | .verbs | join(",")' "${rendered}"
+assert_yaml 1 'select(.kind == "ConfigMap" and .metadata.labels."app.kubernetes.io/component" == "compatibility-policy") |
+  .data."policy.yaml" | from_yaml | .activation.maxConcurrentNodes' "${rendered}"
+for flavor in jammy noble azurelinux3; do
+  assert_yaml azurelustre-azurelustre-csi-driver-compatibility-policy \
+    'select(.kind == "DaemonSet" and .metadata.labels.flavor == "'"${flavor}"'") |
+    .spec.template.spec.containers[] | select(.name == "azurelustre") |
+    .env[] | select(.name == "COMPATIBILITY_POLICY_CONFIGMAP") | .value' "${rendered}"
+done
+helm template azurelustre "${CHART}" --set-string compatibilityPolicy.activation.maxConcurrentNodes=10% \
+  --show-only templates/compatibility-policy-configmap.yaml >"${FIXTURES}/activation-policy.yaml"
+assert_yaml 10% '.data."policy.yaml" | from_yaml | .activation.maxConcurrentNodes' "${FIXTURES}/activation-policy.yaml"
+for setting in maxConcurrentNodes=0 maxConcurrentNodes=101% waitTimeoutSeconds=-1 retryDelaySeconds=0 waitingMessageSeconds=0; do
+  if helm template azurelustre "${CHART}" --set "compatibilityPolicy.activation.${setting}" \
+    >"${FIXTURES}/invalid-activation.log" 2>&1; then
+    fail "accepted invalid activation setting ${setting}"
+  fi
+done
 
 # Full-length namespaces with identical prefixes must not collapse after
 # truncation. Release names are also part of the namespace ownership identity.

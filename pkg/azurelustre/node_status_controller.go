@@ -53,9 +53,14 @@ const (
 	nodeStatusCurrent               = "Current"
 	nodeClientUnknown               = "ClientUnknown"
 	nodeSecurityWithdrawn           = "Withdrawn"
+	nodeSecurityApproved            = "Approved"
+	nodeSecurityNonCurrentApproved  = "NonCurrentApproved"
 	nodeReadyForNewMounts           = "ReadyForNewMounts"
 	nodeStatusUIDKey                = "nodeUID"
 	nodeMetadataKey                 = "metadata"
+	nodeUIDKey                      = "uid"
+	nodeResourceVersionKey          = "resourceVersion"
+	nodeAnnotationsKey              = "annotations"
 )
 
 var nodeStatusGVR = schema.GroupVersionResource{
@@ -73,6 +78,7 @@ type compatibilityPolicy struct {
 	Images            compatibilityPolicyImages        `json:"images"`
 	Clients           map[string]compatibilityPolicyOS `json:"clients"`
 	Bootstrap         compatibilityPolicyBootstrap     `json:"bootstrap"`
+	Activation        clientActivationPolicy           `json:"activation"`
 	fingerprint       string
 }
 
@@ -172,6 +178,13 @@ func (d *Driver) reconcileNodeStatuses(ctx context.Context) error {
 	}
 	desiredRevisions := desiredDaemonSetRevisions(daemonsets.Items, revisions.Items)
 	factsByNode := newestFactsByNode(leases.Items)
+	// Activation API work must not consume the status writers' entire sweep.
+	activationCtx, cancelActivation := context.WithTimeout(ctx, 15*time.Second)
+	defer cancelActivation()
+	activationDone := make(chan error, 1)
+	go func() {
+		activationDone <- d.reconcileNodeActivations(activationCtx, nodes.Items, pods.Items, factsByNode, desiredRevisions, daemonsets.Items)
+	}()
 	observedNodes := make(map[string]struct{}, len(pods.Items))
 	pendingByNode := make(map[string]int, len(pods.Items))
 	pending := make([]computedNodeStatus, 0, len(nodes.Items))
@@ -214,7 +227,7 @@ func (d *Driver) reconcileNodeStatuses(ctx context.Context) error {
 		if node == nil {
 			continue
 		}
-		status := staleFactStatus(node, lease)
+		status := withNodeActivationStatus(node, staleFactStatus(node, lease))
 		pending = append(pending, status)
 		observedNodes[nodeName] = struct{}{}
 	}
@@ -227,7 +240,7 @@ func (d *Driver) reconcileNodeStatuses(ctx context.Context) error {
 		if daemonset == nil {
 			continue
 		}
-		status := missingNodePodStatus(node, daemonset, policy, policyErr)
+		status := withNodeActivationStatus(node, missingNodePodStatus(node, daemonset, policy, policyErr))
 		pending = append(pending, status)
 	}
 	// Include garbage collection in the same fair queue so a fleet that cannot
@@ -251,7 +264,8 @@ func (d *Driver) reconcileNodeStatuses(ctx context.Context) error {
 			return d.garbageCollectNodeStatus(ctx, status, nodesByName)
 		}})
 	}
-	return d.runNodeStatusJobs(ctx, jobs)
+	statusErr := d.runNodeStatusJobs(ctx, jobs)
+	return errors.Join(statusErr, <-activationDone)
 }
 
 type nodeStatusJob struct {
@@ -340,6 +354,9 @@ func parseCompatibilityPolicy(raw []byte) (*compatibilityPolicy, error) {
 		return nil, fmt.Errorf("parse compatibility policy: %w", err)
 	}
 	policy.fingerprint = fmt.Sprintf("%x", sha256.Sum256(raw))
+	if err := policy.Activation.normalize(); err != nil {
+		return nil, err
+	}
 	if len(policy.Clients) == 0 {
 		return nil, errors.New("compatibility policy contains no clients")
 	}
@@ -493,6 +510,35 @@ func (d *Driver) computeNodeStatus(
 		status.mountAdmission = mountAdmissionDenied
 		status.reason = "AdministrativeQuiescence"
 		status.message = fmt.Sprintf("Node annotation %s=denied blocks new mounts.", mountAdmissionAnnotation)
+	}
+	return withNodeActivationStatus(node, status)
+}
+
+func withNodeActivationStatus(node *corev1.Node, status computedNodeStatus) computedNodeStatus {
+	activation, err := readNodeActivation(node)
+	if err != nil {
+		status.mountAdmission = mountAdmissionDenied
+		status.reason = "ActivationStateInvalid"
+		status.message = err.Error()
+	} else if activation != nil {
+		if status.activation == nil {
+			status.activation = map[string]any{}
+		}
+		status.activation["phase"] = activation.Phase
+		status.activation["requestID"] = activation.ID
+		status.activation["source"] = activation.Source
+		status.activation["target"] = activation.Target
+		status.activation["message"] = activation.Message
+		status.activation["ownsCordon"] = activation.OwnsCordon
+		status.activation["deadline"] = activation.Deadline.UTC().Format(time.RFC3339Nano)
+		if !activation.RetryAfter.IsZero() {
+			status.activation["retryAfter"] = activation.RetryAfter.UTC().Format(time.RFC3339Nano)
+		}
+		if activation.holdingSlot() && activation.Phase != activationWaiting {
+			status.mountAdmission = mountAdmissionDenied
+			status.reason = "ClientActivation" + activation.Phase
+			status.message = activation.Message
+		}
 	}
 	return status
 }
@@ -688,9 +734,9 @@ func classifySecurityCompliance(
 		return nodeSecurityWithdrawn
 	}
 	if driverDigest == driverPolicy.DesiredDigest && loaderDigest == loaderPolicy.DesiredDigest {
-		return "Approved"
+		return nodeSecurityApproved
 	}
-	return "NonCurrentApproved"
+	return nodeSecurityNonCurrentApproved
 }
 
 func imageDigest(imageID string) string {

@@ -28,6 +28,7 @@ rules:
       - get
       - list
       - watch
+      - patch
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -120,7 +121,7 @@ rules:
     verbs: ["create"]
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
-    resourceNames: ["azurelustre-node-status-controller"]
+    resourceNames: ["azurelustre-node-status-controller", "azurelustre-node-activation-budget"]
     verbs: ["get", "update"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

@@ -101,6 +101,9 @@ function make_rpm() {
 
 if [[ "${osFamily}" == ubuntu ]]; then
   make_deb "linux-image-${fixture_kernel}" 1 "" ""
+  for library in libnl-3-200 libnl-genl-3-200 libyaml-0-2; do
+    make_deb "${library}" 1 "" ""
+  done
   for identity in "${previous}" "${target}" "${broken_client}"; do
     version="${identity//_/-}"
     make_deb "lustre-client-${version}" 1 "" ""
@@ -219,12 +222,37 @@ fi
 [[ "$(installed_client_packages | sort)" == "${before}" ]]
 rm "${archives[0]%.*}.unexpected.${archives[0]##*.}"
 
+if [[ "${osFamily}" == azurelinux ]]; then
+  keys=("${cache_dir}"/gpg-pubkey-*.asc)
+  cp "${keys[0]}" "${keys[0]}.backup"
+  printf 'corrupt\n' >> "${keys[0]}"
+  if install_prepared_client "${target}"; then
+    echo "A corrupt cached signing key authorized replacement" >&2
+    exit 1
+  fi
+  [[ "$(installed_client_packages | sort)" == "${before}" ]]
+  mv "${keys[0]}.backup" "${keys[0]}"
+  cp "${keys[0]}" "${cache_dir}/gpg-pubkey-00000000-00000000.asc"
+  if install_prepared_client "${target}"; then
+    echo "An unrecorded signing key authorized replacement" >&2
+    exit 1
+  fi
+  [[ "$(installed_client_packages | sort)" == "${before}" ]]
+  rm "${cache_dir}/gpg-pubkey-00000000-00000000.asc"
+fi
+
 # Neither forward installation nor recovery may depend on repository access.
 mv /fixture/repo /fixture/offline-repo
 if [[ "${osFamily}" == ubuntu ]]; then
   kill "${http_pid}"
   wait "${http_pid}" 2>/dev/null || true
   trap - EXIT
+  mv /var/lib/apt/lists /var/lib/apt/offline-lists
+  mkdir /var/lib/apt/lists
+else
+  mapfile -t keys < <(rpm -qa 'gpg-pubkey*')
+  rpm -e "${keys[@]}"
+  mv /fixture/public.asc /fixture/offline-public.asc
 fi
 install_prepared_client "${target}"
 [[ "$(cat /fixture/kmod-version)" == "${target}" ]]
@@ -232,6 +260,24 @@ install_prepared_client "${previous}"
 [[ "$(cat /fixture/kmod-version)" == "${previous}" ]]
 if install_prepared_client "${broken_client}"; then
   echo "A failed package transaction was accepted" >&2
+  exit 1
+fi
+install_prepared_client "${previous}"
+[[ "$(cat /fixture/kmod-version)" == "${previous}" ]]
+# A restarted loader has the shared archives but no installed client packages
+# or repository indexes. Bootstrap tools alone without installing a kmod.
+mapfile -t installed < <(installed_client_packages)
+if [[ "${osFamily}" == ubuntu ]]; then
+  dpkg --purge "${installed[@]}"
+else
+  rpm -e "${installed[@]}"
+  mapfile -t keys < <(rpm -qa 'gpg-pubkey*')
+  rpm -e "${keys[@]}"
+fi
+install_cached_client_utils "${target}"
+[[ ! -e /fixture/kmod-version ]]
+if installed_client_packages | grep -Eq '^(kmod|amlfs)-'; then
+  echo "Tool bootstrap installed kernel-module packages" >&2
   exit 1
 fi
 install_prepared_client "${previous}"

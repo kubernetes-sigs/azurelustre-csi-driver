@@ -274,6 +274,8 @@ spec:
                   fieldPath: metadata.namespace
             - name: MOUNT_ADMISSION_POLICY_ENABLED
               value: {{ .Values.compatibilityPolicy.mountAdmission.capabilityEnabled | quote }}
+            - name: COMPATIBILITY_POLICY_CONFIGMAP
+              value: {{ include "azurelustre.fullname" . }}-compatibility-policy
           securityContext:
             privileged: true
           volumeMounts:

@@ -121,9 +121,9 @@ func (d *Driver) cordonReservedNode(
 	}
 	patch, err := json.Marshal(map[string]any{
 		nodeMetadataKey: map[string]any{
-			"uid":             reservation.NodeUID,
-			"resourceVersion": reservation.NodeResourceVersion,
-			"annotations":     map[string]string{nodeActivationAnnotation: activationJSON},
+			nodeUIDKey:             reservation.NodeUID,
+			nodeResourceVersionKey: reservation.NodeResourceVersion,
+			nodeAnnotationsKey:     map[string]string{nodeActivationAnnotation: activationJSON},
 		},
 		"spec": map[string]any{"unschedulable": true},
 	})
@@ -228,8 +228,9 @@ func (d *Driver) fenceNodeActivationReservation(ctx context.Context, reservation
 	}
 	if raw := node.Annotations[nodeActivationAnnotation]; raw != "" {
 		var activation struct {
-			ID    string `json:"id"`
-			Phase string `json:"phase"`
+			ID         string `json:"id"`
+			Phase      string `json:"phase"`
+			OwnsCordon bool   `json:"ownsCordon"`
 		}
 		if err := json.Unmarshal([]byte(raw), &activation); err != nil || activation.ID == "" {
 			return errors.New("cannot release reservation with malformed Node activation state")
@@ -237,7 +238,7 @@ func (d *Driver) fenceNodeActivationReservation(ctx context.Context, reservation
 		if activation.ID == reservation.ID {
 			switch activation.Phase {
 			case "Succeeded", "Recovered", "Deferred", "Cancelled":
-				if reservation.OwnsCordon && node.Spec.Unschedulable {
+				if reservation.OwnsCordon && activation.OwnsCordon && node.Spec.Unschedulable {
 					return errActivationReservationActive
 				}
 			default:
@@ -250,9 +251,9 @@ func (d *Driver) fenceNodeActivationReservation(ctx context.Context, reservation
 	}
 	patch, err := json.Marshal(map[string]any{
 		nodeMetadataKey: map[string]any{
-			"uid":             reservation.NodeUID,
-			"resourceVersion": reservation.NodeResourceVersion,
-			"annotations":     map[string]string{nodeActivationFence: reservation.ID},
+			nodeUIDKey:             reservation.NodeUID,
+			nodeResourceVersionKey: reservation.NodeResourceVersion,
+			nodeAnnotationsKey:     map[string]string{nodeActivationFence: reservation.ID},
 		},
 	})
 	if err != nil {

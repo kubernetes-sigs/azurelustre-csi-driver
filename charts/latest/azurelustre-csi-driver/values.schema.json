@@ -15,6 +15,21 @@
           "type": "string",
           "enum": ["v1alpha1"]
         },
+        "activation": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "maxConcurrentNodes": {
+              "oneOf": [
+                {"type": "integer", "minimum": 1, "maximum": 2147483647},
+                {"type": "string", "pattern": "^(100|[1-9][0-9]?)%$"}
+              ]
+            },
+            "waitTimeoutSeconds": {"$ref": "#/definitions/activationSeconds"},
+            "retryDelaySeconds": {"$ref": "#/definitions/activationSeconds"},
+            "waitingMessageSeconds": {"$ref": "#/definitions/activationSeconds"}
+          }
+        },
         "images": {
           "description": "Driver and loader approvals are scoped independently to each OS flavor. Empty pairs deny that flavor; runtime policy validation rejects incomplete configured pairs.",
           "type": "object",
@@ -29,6 +44,7 @@
     }
   },
   "definitions": {
+    "activationSeconds": {"type": "integer", "minimum": 1, "maximum": 9223372036},
     "flavorImages": {
       "type": "object",
       "additionalProperties": false,

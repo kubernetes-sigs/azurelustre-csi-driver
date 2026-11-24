@@ -62,11 +62,22 @@ function driver_startup_ready() {
 }
 
 function loader_startup_live() {
+  local record heartbeat observed now
+  record=$(cat "${AZURELUSTRE_NODE_STARTUP_DIR}/loader-started") || return 1
+  if [[ "${record}" == "$(startup_identity) "* ]] &&
+    heartbeat=$(cat "${AZURELUSTRE_NODE_STARTUP_DIR}/loader-heartbeat" 2>/dev/null) &&
+    [[ "${heartbeat}" == "${record} "* ]]; then
+    observed=${heartbeat#"${record} "}
+    now=$(date +%s)
+    if [[ "${observed}" =~ ^[0-9]{1,10}$ ]] && (( now >= observed && now - observed <= 30 )); then
+      return 0
+    fi
+  fi
   if loader_startup_ready; then
     [[ -d /sys/module/lnet ]]
     return
   fi
-  local boot pod client generation started extra now
+  local boot pod client generation started extra
   read -r boot pod client generation started extra < "${AZURELUSTRE_NODE_STARTUP_DIR}/loader-started" || return 1
   [[ "${boot} ${pod} ${client}" == "$(startup_identity)" && -n "${generation}" && -z "${extra}" ]] || return 1
   [[ "${started}" =~ ^[0-9]{1,10}$ ]] || return 1

@@ -13,6 +13,8 @@ data:
     kind: AzureLustreCompatibilityPolicy
     clientSetRevision: {{ .Values.compatibilityPolicy.clientSetRevision }}
     cacheTTLSeconds: {{ .Values.compatibilityPolicy.cacheTTLSeconds }}
+    activation:
+      {{- toYaml .Values.compatibilityPolicy.activation | nindent 6 }}
     mountAdmission:
       enforce: {{ .Values.compatibilityPolicy.mountAdmission.enforce }}
     images:

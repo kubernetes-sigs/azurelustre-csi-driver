@@ -118,6 +118,11 @@ func (d *Driver) NodePublishVolume(
 		isOperationSucceeded = true
 		return &csi.NodePublishVolumeResponse{}, nil
 	}
+	unlockActivation, err := d.lockActivationMount()
+	if err != nil {
+		return nil, err
+	}
+	defer unlockActivation()
 	if err := d.checkNodeStartup(); err != nil {
 		return nil, status.Error(codes.Unavailable, err.Error())
 	}

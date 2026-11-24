@@ -175,6 +175,7 @@ type Driver struct {
 	volumeLocks      *volumeLocks
 	kernelModuleLock sync.Mutex
 	nodeStartup      *nodeStartup
+	nodeActivation   *nodeActivation
 
 	cloud              *azureconfig.Config
 	resourceGroup      string
@@ -330,6 +331,7 @@ func newDriver(ctx context.Context, options *DriverOptions, newPingCache func(ut
 			return nil, err
 		}
 		d.nodeStartup.observe = d.observeNodeStartupRuntime
+		d.nodeActivation = newNodeActivation(d.nodeStartup)
 	}
 
 	return &d, nil
@@ -508,6 +510,8 @@ func (d *Driver) Run(ctx context.Context, endpoint string) error {
 
 	stopStartup := d.startNodeStartup(ctx)
 	defer stopStartup()
+	stopActivation := d.startNodeActivation(ctx)
+	defer stopActivation()
 	if d.nodeStartup == nil {
 		d.removeNotReadyTaintIfNeeded()
 	}

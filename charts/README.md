@@ -133,10 +133,38 @@ Use `--set node.cleanupCapableStartup=false` only to retain legacy startup.
 That mode waits for loader readiness and installs driver utilities before
 opening CSI, so package failures can block cleanup.
 
-This is not module activation or evidence of extension-platform auto-upgrade.
-It does not change the rolling-update budget, unmount behavior, or explicit
-retirement semantics. Qualify the matching images and fault/recovery behavior
-before deploying a source build to production.
+### Coordinated client activation
+
+Cleanup-capable nodes automatically prepare the desired version-named client and
+kmod packages. The status-controller leader reserves a cluster-wide slot and
+cordons the node. Existing workloads are not evicted: CSI cleanup stays available,
+and the driver waits until all visible Lustre mounts, including temporary and
+non-CSI mounts, are gone. It then gates new mounts, requests nonforced module
+unloading, and asks the credential-free loader to replace the packages offline.
+The loader obtains fresh policy authorization through the driver before loading
+the target or recovering a cached, currently supported previous client.
+
+| `compatibilityPolicy.activation` setting | Default | Meaning |
+| --- | --- | --- |
+| `maxConcurrentNodes` | `1` | Cluster-wide count or percentage such as `"10%"`, rounded up across managed nodes |
+| `waitTimeoutSeconds` | `1800` | Pre-switch wait before deferring |
+| `retryDelaySeconds` | `3600` | Delay before retrying a deferred or recovered attempt |
+| `waitingMessageSeconds` | `300` | Interval between workload-pause guidance messages |
+
+This budget is separate from the per-flavor DaemonSet rolling-update budget.
+On a pre-switch timeout, only a CSI-owned cordon is removed. Once switching
+starts, neither a timeout nor leader failover frees the slot or uncordons the
+node without fresh evidence of a healthy supported runtime. Failed nodes retain
+their slot. Pre-existing external cordons are always preserved.
+
+See [workload pause and recovery guidance](../docs/csi-debug.md#client-activation-and-pausing-workloads).
+Do not delete the activation annotations or the exclusive-namespace activation
+Lease while requests are active. The controller fails closed if coordination
+state is missing or inconsistent.
+
+These source changes are not evidence of extension-platform auto-upgrade or
+supported-kernel qualification. Qualify matching images, real module switching,
+API-server ownership races, and fault/recovery behavior before release.
 
 ## Uninstall
 

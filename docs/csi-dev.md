@@ -122,7 +122,13 @@ exercises real APT/dpkg and tdnf/RPM transactions with synthetic version-named
 client, kmod, and kernel packages. It checks offline A-to-B-to-A replacement,
 missing dependencies, reverse dependencies, cache corruption, and preservation
 of the kernel package. It also injects a package script failure and reinstalls A
-offline from the partially installed target. The fixture stubs `modinfo`; it does not load kernel modules
+offline from the partially installed target, bootstraps userspace from cached
+artifacts without a kmod, and removes APT indexes before offline operations.
+RPM fixtures also remove container-local signing keys and the original key URL:
+only checksum-bound public keys cached after signature verification can restore
+offline installation. Corrupt or unrecorded cached keys are rejected; signature
+checking stays enabled.
+The fixture stubs `modinfo`; it does not load kernel modules
 or qualify production client packages.
 
 Build disposable test images with native rootless Podman:
@@ -153,9 +159,12 @@ done
 These tests install packages inside their disposable containers. Do not run them
 directly on a development host or add privileged mode or host filesystem mounts.
 They are separate from `make verify`, which runs the mocked entrypoint safety
-tests without requiring Podman. Automatic cordon and module activation require
-additional controller/node coordination; package installation alone does not
-establish that the desired client is active.
+tests without requiring Podman. Controller/node/loader unit tests simulate
+reservation races, mount exclusion, policy withdrawal, unload failures and
+recovery; they do not establish supported-kernel behavior. Real-kernel
+qualification must cover A-to-B-to-A with workloads, partial unload/install
+failures, controller failover, Pod/loader/driver restart, and policy withdrawal.
+Package installation alone does not establish that the desired client is active.
 
 ### Volume statistics
 

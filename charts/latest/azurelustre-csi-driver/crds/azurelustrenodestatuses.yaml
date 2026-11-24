@@ -130,6 +130,25 @@ spec:
                 activation:
                   type: object
                   x-kubernetes-preserve-unknown-fields: true
+                  properties:
+                    phase:
+                      type: string
+                    requestID:
+                      type: string
+                    source:
+                      type: string
+                    target:
+                      type: string
+                    message:
+                      type: string
+                    ownsCordon:
+                      type: boolean
+                    deadline:
+                      type: string
+                      format: date-time
+                    retryAfter:
+                      type: string
+                      format: date-time
                 conditions:
                   type: array
                   items:

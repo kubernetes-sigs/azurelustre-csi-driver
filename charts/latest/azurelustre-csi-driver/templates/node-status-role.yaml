@@ -8,6 +8,10 @@ metadata:
     {{- include "azurelustre.labels" . | nindent 4 }}
 rules:
   - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ printf "%s-compatibility-policy" (include "azurelustre.fullname" .) | quote }}]
+    verbs: ["get"]
+  - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get"]
   - apiGroups: ["coordination.k8s.io"]

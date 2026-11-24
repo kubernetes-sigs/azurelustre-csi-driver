@@ -402,10 +402,9 @@ function install_pkg() {
   if [[ "${osFamily}" == "azurelinux" ]]; then
     tdnf install -y --disablerepo="*" --enablerepo="amlfs" --enablerepo="azurelinux-official-base" "$@"
   else
-    local -a supervised_options=()
-    if [[ "${AZURELUSTRE_CSI_ROLE:-}" == driver-utils ]]; then
+    local -a supervised_options=(-o DPkg::Use-Pty=0)
+    if [[ "${AZURELUSTRE_CSI_ROLE:-}" == driver-utils || "${AZURELUSTRE_CSI_ROLE:-}" == loader-bootstrap ]]; then
       # APT's PTY child starts a new session, escaping the worker's group kill.
-      supervised_options=(-o DPkg::Use-Pty=0)
       if compgen -G '/var/lib/dpkg/updates/[0-9]*' >/dev/null; then
         # A killed transaction leaves a journal that APT will refuse to open.
         if ! DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold --configure -a; then
@@ -550,7 +549,7 @@ function verify_client_package_cache() (
   if [[ "${osFamily}" == ubuntu ]]; then
     actual=$(sha256sum -- ./*.deb) || return 1
   else
-    actual=$(sha256sum -- ./*.rpm) || return 1
+    actual=$(sha256sum -- ./*.rpm ./gpg-pubkey-*.asc) || return 1
   fi
   # Installation uses every cached RPM; unrecorded additions must fail too.
   [[ "${recorded}" == "${actual}" ]]
@@ -566,11 +565,13 @@ function prepare_client_packages() (
   mkdir -p "${cache}" || return 1
   local -a packages=()
   if [[ "${osFamily}" == ubuntu ]]; then
+    local -a utils=()
+    read -r -a utils <<<"$(utils_package_spec)"
     # Resolve against an empty installed set: A and B have different names and
     # conflicting userspace packages. Preparation must not remove installed A.
     apt-get -y --download-only --no-install-recommends \
       -o Dir::State::status=/dev/null -o "Dir::Cache::archives=${cache}" \
-      install "$(full_package_spec)" || return 1
+      install "$(full_package_spec)" "${utils[@]}" || return 1
     mapfile -t packages < <(find "${cache}" -maxdepth 1 -type f -name '*.deb' | sort)
     [[ ${#packages[@]} -gt 0 ]] || return 1
     local package found=false
@@ -598,15 +599,37 @@ function prepare_client_packages() (
       fi
     done
     [[ "${found}" == true ]] || return 1
+    local keys key
+    keys=$(rpm -qa --queryformat '%{NAME}-%{VERSION}-%{RELEASE}\n' 'gpg-pubkey*') || return 1
+    [[ -n "${keys}" ]] || return 1
+    # Export only public keys from the trusted RPM database after every
+    # archive's signature passed. A restarted container loses that database.
+    for key in "${cache}"/gpg-pubkey-*.asc; do
+      if [[ -f "${key}" ]]; then
+        rm -- "${key}" || return 1
+      fi
+    done
+    while IFS= read -r key; do
+      [[ "${key}" =~ ^gpg-pubkey-[[:xdigit:]]+-[[:xdigit:]]+$ ]] || return 1
+      rpm -q --queryformat '%{DESCRIPTION}\n' "${key}" > "${cache}/${key}.asc" || return 1
+    done <<<"${keys}"
   fi
   cd "${cache}" || return 1
   if [[ "${osFamily}" == ubuntu ]]; then
     sha256sum -- ./*.deb > SHA256SUMS.tmp || return 1
   else
-    sha256sum -- ./*.rpm > SHA256SUMS.tmp || return 1
+    sha256sum -- ./*.rpm ./gpg-pubkey-*.asc > SHA256SUMS.tmp || return 1
   fi
   mv SHA256SUMS.tmp SHA256SUMS
 )
+
+function restore_cached_client_keys() {
+  [[ "${osFamily}" == azurelinux ]] || return 0
+  local cache
+  cache=$(client_package_cache "$1") || return 1
+  verify_client_package_cache "$1" || return 1
+  rpm --import "${cache}"/gpg-pubkey-*.asc
+}
 
 function installed_client_packages() {
   local state package
@@ -649,6 +672,7 @@ function install_prepared_client() (
   cache=$(client_package_cache "${identity}") || return 1
   verify_client_package_cache "${identity}" || return 1
   select_client_identity "${identity}" || return 1
+  restore_cached_client_keys "${identity}" || return 1
   check_client_package_removal || return 1
   installed=$(installed_client_packages) || return 1
   local -a old=() packages=()
@@ -663,9 +687,10 @@ function install_prepared_client() (
     fi
   fi
   if [[ "${osFamily}" == ubuntu ]]; then
+    mapfile -t packages < <(find "${cache}" -maxdepth 1 -type f -name '*.deb' | sort)
     DEBIAN_FRONTEND=noninteractive apt-get -y --no-download --no-install-recommends \
       -o DPkg::Use-Pty=0 -o DPkg::options::=--force-confdef -o DPkg::options::=--force-confold \
-      -o "Dir::Cache::archives=${cache}" install "$(full_package_spec)" || return 1
+      -o "Dir::Cache::archives=${cache}" install "${packages[@]}" || return 1
   else
     mapfile -t packages < <(find "${cache}" -maxdepth 1 -type f -name '*.rpm' | sort)
     tdnf --disablerepo='*' install -y "${packages[@]}" || return 1
@@ -675,6 +700,72 @@ function install_prepared_client() (
   vermagic=$(modinfo -F vermagic lustre) || return 1
   [[ "${vermagic%% *}" == "$(uname -r)" ]]
 )
+
+function install_cached_client_utils() (
+  local cache archive name
+  cache=$(client_package_cache "$1") || return 1
+  verify_client_package_cache "$1" || return 1
+  restore_cached_client_keys "$1" || return 1
+  local -a archives=() utils=()
+  if [[ "${osFamily}" == ubuntu ]]; then
+    mapfile -t archives < <(find "${cache}" -maxdepth 1 -type f -name '*.deb' | sort)
+  else
+    mapfile -t archives < <(find "${cache}" -maxdepth 1 -type f -name '*.rpm' | sort)
+  fi
+  for archive in "${archives[@]}"; do
+    if [[ "${osFamily}" == ubuntu ]]; then
+      name=$(dpkg-deb -f "${archive}" Package) || return 1
+    else
+      name=$(rpm -qp --queryformat '%{NAME}' "${archive}") || return 1
+    fi
+    case "${name}" in
+      amlfs-lustre-client-*|kmod-lustre-client-*|linux-image-*|linux-modules-*|linux-headers-*|kernel|kernel-*) continue ;;
+      *) utils+=("${archive}") ;;
+    esac
+  done
+  [[ ${#utils[@]} -gt 0 ]] || return 1
+  if [[ "${osFamily}" == ubuntu ]]; then
+    prepare_depmod_stub
+    DEBIAN_FRONTEND=noninteractive apt-get -y --no-download --no-install-recommends \
+      -o DPkg::Use-Pty=0 -o "Dir::Cache::archives=${cache}" install "${utils[@]}"
+  else
+    tdnf --disablerepo='*' install -y "${utils[@]}"
+  fi
+)
+
+function prepare_loader_activation_packages() {
+  local target source="${AZURELUSTRE_ACTIVATION_CLIENT:-}" installed tool tools_client
+  target=$(wanted_module_version)
+  tools_client="${target}"
+  if ! verify_client_package_cache "${target}"; then
+    if [[ "${role}" == loader-resume ]]; then
+      verify_client_package_cache "${source}" || return 1
+      tools_client="${source}"
+    else
+      validate_client_version
+      setup_pmc_repo
+      prepare_client_packages "${target}"
+    fi
+  fi
+  for tool in lnetctl lustre_rmmod mount.lustre; do
+    if ! command -v "${tool}" >/dev/null; then
+      installed=$(installed_client_packages)
+      [[ -z "${installed}" ]] || {
+        echo "Existing client packages lack activation tools; preserving them." >&2
+        return 1
+      }
+      install_cached_client_utils "${tools_client}"
+      break
+    fi
+  done
+  # Interrupted attempts use only existing artifacts, even if a repository
+  # could supply a missing fallback.
+  if [[ "${role}" != loader-resume && -n "${source}" && "${source}" != "${target}" ]] && ! verify_client_package_cache "${source}"; then
+    if ! prepare_client_packages "${source}"; then
+      echo "Previous client ${source} could not be cached; local recovery may be unavailable." >&2
+    fi
+  fi
+}
 
 # ---- per-role flows ----
 
@@ -693,6 +784,10 @@ function exec_csi_driver() {
 # reconciles LNet configuration for the life of the pod. It never execs the
 # CSI driver.
 function run_loader() {
+  if [[ -n "${AZURELUSTRE_NODE_STARTUP_DIR:-}" ]]; then
+    run_coordinated_loader
+    return
+  fi
   install_lustre_client "full"
 
   load_lnet
@@ -712,6 +807,10 @@ function run_loader() {
     reconcile_lnet || echo "$(date -u) LNet reconciliation did not complete this cycle; will retry in ${RECONCILE_INTERVAL_SECONDS}s."
   done
   # Not reached.
+}
+
+function run_coordinated_loader() {
+  exec /app/azurelustreplugin --node-client-loader
 }
 
 # run_driver normally installs userspace utils after the loader's startup gate.
@@ -744,12 +843,24 @@ function main() {
   trap 'echo "$(date -u) Termination signal received; exiting without unloading resident Lustre/LNet modules."; exit 0' TERM INT
 
   role="${AZURELUSTRE_CSI_ROLE:-}"
+  if [[ "${role}" == loader-runtime ]]; then
+    set +o xtrace
+    case "${AZURELUSTRE_ACTIVATION_CLIENT:-}" in
+      load) load_lnet ;;
+      reconcile) reconcile_lnet ;;
+      *) return 1 ;;
+    esac
+    return
+  fi
   if [[ "${role}" == loader && -n "${AZURELUSTRE_NODE_STARTUP_DIR:-}" ]]; then
     begin_loader_startup
     trap 'clear_loader_startup' EXIT
   fi
   detect_os_family
-  update_ca_trust
+  case "${role}" in
+    loader-install|loader-verify|loader-prepare|loader-resume) ;;
+    *) update_ca_trust ;;
+  esac
 
   # RECONCILE_INTERVAL_SECONDS controls how often the loader sidecar re-checks
   # and re-applies LNet configuration. Overridable via env for testing.
@@ -761,6 +872,14 @@ function main() {
   echo "$(date -u) Command line arguments: $*"
   case "${role}" in
     loader)     run_loader ;;
+    loader-bootstrap) install_lustre_client "full"; load_lnet ;;
+    loader-prepare|loader-resume) prepare_loader_activation_packages ;;
+    loader-verify)
+      verify_client_package_cache "${AZURELUSTRE_ACTIVATION_CLIENT:?}"
+      restore_cached_client_keys "${AZURELUSTRE_ACTIVATION_CLIENT}"
+      check_client_package_removal
+      ;;
+    loader-install) install_prepared_client "${AZURELUSTRE_ACTIVATION_CLIENT:?}" ;;
     driver)     run_driver "$@" ;;
     driver-utils) install_lustre_client "utils" ;;
     controller) run_controller "$@" ;;

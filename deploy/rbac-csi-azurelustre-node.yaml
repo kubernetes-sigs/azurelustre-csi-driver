@@ -54,6 +54,10 @@ metadata:
     app.kubernetes.io/part-of: azurelustre-csi-driver
     app.kubernetes.io/version: latest
 rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["csi-azurelustre-compatibility-policy"]
+    verbs: ["get"]
   - apiGroups:
       - ""
     resources:

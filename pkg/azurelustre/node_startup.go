@@ -72,17 +72,13 @@ func newNodeStartup(dir, desiredClient string) (*nodeStartup, error) {
 	if !info.IsDir() {
 		return nil, errors.New("node startup path is not a directory")
 	}
-	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	identity, err := readNodeStartupIdentity(desiredClient)
 	if err != nil {
 		return nil, err
 	}
-	bootID, podUID := strings.TrimSpace(string(boot)), os.Getenv("POD_UID")
-	if uuid.Parse(bootID) == nil || uuid.Parse(podUID) == nil || desiredClient == "" {
-		return nil, errors.New("node startup requires boot, Pod and desired-client identities")
-	}
 	s := &nodeStartup{
 		dir:           dir,
-		identity:      bootID + " " + podUID + " " + desiredClient,
+		identity:      identity,
 		retryDelay:    time.Minute,
 		probeInterval: 5 * time.Second,
 		install: func(ctx context.Context) error {
@@ -100,6 +96,18 @@ func newNodeStartup(dir, desiredClient string) (*nodeStartup, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+func readNodeStartupIdentity(desiredClient string) (string, error) {
+	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return "", err
+	}
+	bootID, podUID := strings.TrimSpace(string(boot)), os.Getenv("POD_UID")
+	if uuid.Parse(bootID) == nil || uuid.Parse(podUID) == nil || desiredClient == "" {
+		return "", errors.New("node startup requires boot, Pod and desired-client identities")
+	}
+	return bootID + " " + podUID + " " + desiredClient, nil
 }
 
 // Cancel the owned process group, not just the shell: package tools and probe

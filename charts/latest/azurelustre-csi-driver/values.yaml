@@ -179,6 +179,12 @@ compatibilityPolicy:
   # Enforcement requires desired digests to appear in both role-specific
   # approvedDigests lists for each configured flavor.
   cacheTTLSeconds: 3600
+  # Cluster-wide activation, separate from each DaemonSet's rollout budget.
+  activation:
+    maxConcurrentNodes: 1
+    waitTimeoutSeconds: 1800
+    retryDelaySeconds: 3600
+    waitingMessageSeconds: 300
   mountAdmission:
     # This capability flag is captured in the node pod template.
     # Wait for capable pods on every node before turning on dynamic enforcement.

@@ -128,7 +128,7 @@ func (d *Driver) checkAdmissionEvidence(ctx context.Context, object *unstructure
 	// Recheck the active pod flavor's image policies at the mount boundary,
 	// rather than trusting an Allowed decision as a global digest allowlist.
 	switch classifySecurityCompliance(lease, pod.Labels["flavor"], policy.Images) {
-	case "Approved", "NonCurrentApproved":
+	case nodeSecurityApproved, nodeSecurityNonCurrentApproved:
 	case nodeSecurityWithdrawn:
 		return mountAdmissionError(d.NodeID, "ImageDigestWithdrawn", "the running images are not approved for the current pod flavor")
 	default:

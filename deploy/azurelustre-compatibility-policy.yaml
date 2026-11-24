@@ -15,6 +15,11 @@ data:
     kind: AzureLustreCompatibilityPolicy
     clientSetRevision: 1
     cacheTTLSeconds: 3600
+    activation:
+      maxConcurrentNodes: 1
+      retryDelaySeconds: 3600
+      waitTimeoutSeconds: 1800
+      waitingMessageSeconds: 300
     mountAdmission:
       enforce: false
     images:
