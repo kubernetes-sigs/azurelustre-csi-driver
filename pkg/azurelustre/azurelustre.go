@@ -28,6 +28,7 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v6"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/storagecache/armstoragecache/v4"
@@ -45,7 +46,6 @@ import (
 	"sigs.k8s.io/azurelustre-csi-driver/pkg/util"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/configloader"
-	azure "sigs.k8s.io/cloud-provider-azure/pkg/provider"
 	azureconfig "sigs.k8s.io/cloud-provider-azure/pkg/provider/config"
 )
 
@@ -176,7 +176,7 @@ type Driver struct {
 	kernelModuleLock sync.Mutex
 	nodeStartup      *nodeStartup
 
-	cloud              *azure.Cloud
+	cloud              *azureconfig.Config
 	resourceGroup      string
 	location           string
 	dynamicProvisioner DynamicProvisionerInterface
@@ -210,10 +210,10 @@ type Driver struct {
 // NewDriver creates a new Driver. Assumes vendor version is equal to driver version &
 // does not support optional driver plugin info manifest field. Refer to CSI spec for more details.
 func NewDriver(ctx context.Context, options *DriverOptions) (*Driver, error) {
-	return newDriver(ctx, options, newClusterPingCache)
+	return newDriver(ctx, options, newClusterPingCache, nil)
 }
 
-func newDriver(ctx context.Context, options *DriverOptions, newPingCache func(util.CommandRunnerInterface) (*clusterPingCache, error)) (*Driver, error) {
+func newDriver(ctx context.Context, options *DriverOptions, newPingCache func(util.CommandRunnerInterface) (*clusterPingCache, error), azureTransport policy.Transporter) (*Driver, error) {
 	d := Driver{
 		volumeLocks:                       newVolumeLocks(),
 		enableAzureLustreMockMount:        options.EnableAzureLustreMockMount,
@@ -269,8 +269,6 @@ func newDriver(ctx context.Context, options *DriverOptions, newPingCache func(ut
 		return &d, nil
 	}
 
-	az := &azure.Cloud{}
-
 	credFile := azureConfigFilePath()
 	config, err := configloader.Load[azureconfig.Config](ctx, nil, &configloader.FileLoaderConfig{
 		FilePath: credFile,
@@ -283,7 +281,7 @@ func newDriver(ctx context.Context, options *DriverOptions, newPingCache func(ut
 		if d.enableAzureLustreMockDynProv {
 			klog.V(2).Infof("no cloud config provided, driver running with mock dynamic provisioning")
 			d.dynamicProvisioner = &DynamicProvisioner{}
-			d.cloud = az
+			d.cloud = &azureconfig.Config{}
 		} else {
 			return nil, errors.New("no cloud config provided")
 		}
@@ -294,10 +292,7 @@ func newDriver(ctx context.Context, options *DriverOptions, newPingCache func(ut
 				return nil, err
 			}
 		}
-		if err = az.InitializeCloudFromConfig(ctx, config, false, false); err != nil {
-			klog.Warningf("InitializeCloudFromConfig failed with error: %v", err)
-		}
-		d.cloud = az
+		d.cloud = config
 		d.resourceGroup = config.ResourceGroup
 		d.location = config.Location
 		// Get kubernetes client for taint removal functionality
@@ -320,7 +315,7 @@ func newDriver(ctx context.Context, options *DriverOptions, newPingCache func(ut
 			Steps:    10, // Max delay = 0.5 * 2^9 = ~4 minutes
 		}
 		if d.podRole == controllerPod {
-			if err = d.initDynamicProvisioner(config); err != nil {
+			if err = d.initDynamicProvisioner(config, azureTransport); err != nil {
 				return nil, err
 			}
 		}
@@ -379,13 +374,17 @@ func (d *Driver) networkSubscriptionID() string {
 
 // initDynamicProvisioner builds the Azure credential and ARM clients. Node pods
 // never call ARM, so they leave the provisioner unset.
-func (d *Driver) initDynamicProvisioner(config *azureconfig.Config) error {
+func (d *Driver) initDynamicProvisioner(config *azureconfig.Config, transport policy.Transporter) error {
 	klog.Infof("%s", azureIdentityConfigurationMessage())
 	// Keep credential and ARM client options separate: both need the selected
 	// Azure cloud, but ARM-only settings must not change credential behavior.
 	credentialClientOptions, resourceClientOptions, err := getAzureClientOptions(config)
 	if err != nil {
 		return fmt.Errorf("failed to get Azure client options: %w", err)
+	}
+	if transport != nil {
+		credentialClientOptions.Transport = transport
+		resourceClientOptions.Transport = transport
 	}
 	cred, err := azidentity.NewDefaultAzureCredential(&azidentity.DefaultAzureCredentialOptions{
 		ClientOptions: credentialClientOptions,

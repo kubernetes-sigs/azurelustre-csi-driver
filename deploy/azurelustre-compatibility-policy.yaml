@@ -49,17 +49,17 @@ data:
       noble:
         desired:
           version: "2.17.0"
-          shaSuffix: "24-gf517bc4"
+          shaSuffix: "28-gc7c975e"
         compatible:
           - version: "2.17.0"
-            shaSuffix: "24-gf517bc4"
+            shaSuffix: "28-gc7c975e"
       azurelinux3:
         desired:
           version: "2.17.0"
-          shaSuffix: "24-gf517bc4"
+          shaSuffix: "28-gc7c975e"
         compatible:
           - version: "2.17.0"
-            shaSuffix: "24-gf517bc4"
+            shaSuffix: "28-gc7c975e"
     bootstrap:
       enabled: false
       expiresAt: ""

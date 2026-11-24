@@ -342,10 +342,10 @@ driver image family when it packages a chart:
 | `node.jammy.lustreClient.shaSuffix` | Lustre client SHA suffix for jammy flavor | `39-g2d32b59` |
 | `node.jammy.lustreClient.compatible` | Additional jammy clients allowed during rollout or rollback | `[]` |
 | `node.noble.lustreClient.version` | Lustre client version for noble flavor | `2.17.0` |
-| `node.noble.lustreClient.shaSuffix` | Lustre client SHA suffix for noble flavor | `24-gf517bc4` |
+| `node.noble.lustreClient.shaSuffix` | Lustre client SHA suffix for noble flavor | `28-gc7c975e` |
 | `node.noble.lustreClient.compatible` | Additional noble clients allowed during rollout or rollback | `[]` |
 | `node.azurelinux3.lustreClient.version` | Lustre client version for azurelinux3 flavor | `2.17.0` |
-| `node.azurelinux3.lustreClient.shaSuffix` | Lustre client SHA suffix for azurelinux3 flavor | `24-gf517bc4` |
+| `node.azurelinux3.lustreClient.shaSuffix` | Lustre client SHA suffix for azurelinux3 flavor | `28-gc7c975e` |
 | `node.azurelinux3.lustreClient.compatible` | Additional Azure Linux 3 clients allowed during rollout or rollback | `[]` |
 | `node.extraArgs` | Extra args passed to node driver | `["-v=5"]` |
 | `compatibilityPolicy.clientSetRevision` | Monotonic revision of the desired/compatible client set | `1` |
