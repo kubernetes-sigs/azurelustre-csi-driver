@@ -115,6 +115,48 @@ successful no-op; a polling timeout does not establish that deletion completed.
 
 &nbsp;
 
+### Native offline client-package fixtures
+
+[The package fixture test](../test/deploy/verify-native-client-packages.sh)
+exercises real APT/dpkg and tdnf/RPM transactions with synthetic version-named
+client, kmod, and kernel packages. It checks offline A-to-B-to-A replacement,
+missing dependencies, reverse dependencies, cache corruption, and preservation
+of the kernel package. It also injects a package script failure and reinstalls A
+offline from the partially installed target. The fixture stubs `modinfo`; it does not load kernel modules
+or qualify production client packages.
+
+Build disposable test images with native rootless Podman:
+
+```sh
+podman build -t localhost/csi-package-test-ubuntu -f - . <<'EOF'
+FROM docker.io/library/ubuntu:24.04
+RUN apt-get update && apt-get install -y --no-install-recommends python3
+EOF
+
+podman build -t localhost/csi-package-test-azurelinux -f - . <<'EOF'
+FROM mcr.microsoft.com/azurelinux/base/core:3.0
+RUN tdnf install -y rpm-build rpm-sign createrepo_c
+EOF
+```
+
+From the repository root, run each image without external networking:
+
+```sh
+for flavor in ubuntu azurelinux; do
+  podman run --rm --network=none \
+    -e AZURELUSTRE_DISPOSABLE_PACKAGE_TEST=yes \
+    -v "$PWD:/src:ro" "localhost/csi-package-test-${flavor}" \
+    bash /src/test/deploy/verify-native-client-packages.sh
+done
+```
+
+These tests install packages inside their disposable containers. Do not run them
+directly on a development host or add privileged mode or host filesystem mounts.
+They are separate from `make verify`, which runs the mocked entrypoint safety
+tests without requiring Podman. Automatic cordon and module activation require
+additional controller/node coordination; package installation alone does not
+establish that the desired client is active.
+
 ### Volume statistics
 
 Use the published Kubernetes modules rather than importing `k8s.io/kubernetes`.

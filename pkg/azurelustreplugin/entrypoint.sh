@@ -520,6 +520,162 @@ function install_lustre_client() {
   echo "$(date -u) Installed Lustre client packages for: ${spec[*]}"
 }
 
+# ---- offline client package replacement ----
+
+function client_package_cache() {
+  local identity="$1" kernel base="${AZURELUSTRE_NODE_STARTUP_DIR:-}"
+  [[ "${base}" == /* && "${base}" != / && -d "${base}" ]] || return 1
+  kernel=$(uname -r) || return 1
+  [[ "${identity}" =~ ^[0-9][a-zA-Z0-9._+-]*$ && "${identity}" == *_* ]] || return 1
+  [[ "${kernel}" =~ ^[a-zA-Z0-9._+-]+$ ]] || return 1
+  printf '%s/packages/%s/%s' "${base}" "${identity}" "${kernel}"
+}
+
+function select_client_identity() {
+  local identity="$1"
+  LUSTRE_VERSION="${identity%%_*}"
+  CLIENT_SHA_SUFFIX="${identity#*_}"
+  CLIENT_SHA_SUFFIX="${CLIENT_SHA_SUFFIX//_/-}"
+  validate_client_version || return 1
+  [[ "$(wanted_module_version)" == "${identity}" ]]
+}
+
+function verify_client_package_cache() (
+  local cache recorded actual
+  cache=$(client_package_cache "$1") || return 1
+  [[ -d "${cache}" ]] || return 1
+  cd "${cache}" || return 1
+  [[ -s SHA256SUMS ]] || return 1
+  recorded=$(cat SHA256SUMS) || return 1
+  if [[ "${osFamily}" == ubuntu ]]; then
+    actual=$(sha256sum -- ./*.deb) || return 1
+  else
+    actual=$(sha256sum -- ./*.rpm) || return 1
+  fi
+  # Installation uses every cached RPM; unrecorded additions must fail too.
+  [[ "${recorded}" == "${actual}" ]]
+)
+
+function prepare_client_packages() (
+  local identity="$1" cache
+  cache=$(client_package_cache "${identity}") || return 1
+  select_client_identity "${identity}" || return 1
+  if verify_client_package_cache "${identity}"; then
+    return
+  fi
+  mkdir -p "${cache}" || return 1
+  local -a packages=()
+  if [[ "${osFamily}" == ubuntu ]]; then
+    # Resolve against an empty installed set: A and B have different names and
+    # conflicting userspace packages. Preparation must not remove installed A.
+    apt-get -y --download-only --no-install-recommends \
+      -o Dir::State::status=/dev/null -o "Dir::Cache::archives=${cache}" \
+      install "$(full_package_spec)" || return 1
+    mapfile -t packages < <(find "${cache}" -maxdepth 1 -type f -name '*.deb' | sort)
+    [[ ${#packages[@]} -gt 0 ]] || return 1
+    local package found=false
+    for package in "${packages[@]}"; do
+      if [[ "$(dpkg-deb -f "${package}" Package)" == "${pkgName}" ]]; then
+        [[ "$(dpkg-deb -f "${package}" Version)" == "$(uname -r)" ]] || return 1
+        found=true
+      fi
+    done
+    [[ "${found}" == true ]] || return 1
+  else
+    mkdir -p "${cache}/resolve" || return 1
+    tdnf --installroot="${cache}/resolve" --setopt=reposdir=/etc/yum.repos.d \
+      --releasever=3.0 --downloadonly --downloaddir="${cache}" \
+      --disablerepo='*' --enablerepo=amlfs --enablerepo=azurelinux-official-base \
+      install -y "$(full_package_spec)" || return 1
+    mapfile -t packages < <(find "${cache}" -maxdepth 1 -type f -name '*.rpm' | sort)
+    [[ ${#packages[@]} -gt 0 ]] || return 1
+    local package signature found=false
+    for package in "${packages[@]}"; do
+      signature=$(LC_ALL=C rpm --checksig "${package}") || return 1
+      [[ "${signature}" == *"digests signatures OK" ]] || return 1
+      if [[ "$(rpm -qp --queryformat '%{NAME}' "${package}")" == "${pkgName}" ]]; then
+        found=true
+      fi
+    done
+    [[ "${found}" == true ]] || return 1
+  fi
+  cd "${cache}" || return 1
+  if [[ "${osFamily}" == ubuntu ]]; then
+    sha256sum -- ./*.deb > SHA256SUMS.tmp || return 1
+  else
+    sha256sum -- ./*.rpm > SHA256SUMS.tmp || return 1
+  fi
+  mv SHA256SUMS.tmp SHA256SUMS
+)
+
+function installed_client_packages() {
+  local state package
+  if [[ "${osFamily}" == ubuntu ]]; then
+    dpkg-query -W -f='${db:Status-Status} ${binary:Package}\n' |
+      while read -r state package; do
+        if [[ "${state}" != not-installed && "${package}" =~ ^(amlfs-lustre-client-|kmod-lustre-client-|lustre-client-)[0-9] ]]; then
+          printf '%s\n' "${package}"
+        fi
+      done
+  else
+    rpm -qa --queryformat '%{NAME}\n' |
+      while read -r package; do
+        if [[ "${package}" =~ ^(amlfs-lustre-client-|kmod-lustre-client-|lustre-client-)[0-9] ]]; then
+          printf '%s\n' "${package}"
+        fi
+      done
+  fi
+}
+
+function check_client_package_removal() {
+  local installed
+  installed=$(installed_client_packages) || return 1
+  [[ -n "${installed}" ]] || return 0
+  local -a packages=()
+  mapfile -t packages <<<"${installed}"
+  if [[ "${osFamily}" == ubuntu ]]; then
+    dpkg --no-act --purge "${packages[@]}"
+  else
+    rpm -e --test "${packages[@]}"
+  fi
+}
+
+function install_prepared_client() (
+  local identity="$1" cache installed
+  if lustre_modules_loaded; then
+    echo "Refusing package replacement while Lustre/LNet modules are resident." >&2
+    return 1
+  fi
+  cache=$(client_package_cache "${identity}") || return 1
+  verify_client_package_cache "${identity}" || return 1
+  select_client_identity "${identity}" || return 1
+  check_client_package_removal || return 1
+  installed=$(installed_client_packages) || return 1
+  local -a old=() packages=()
+  if [[ -n "${installed}" ]]; then
+    mapfile -t old <<<"${installed}"
+    if [[ "${osFamily}" == ubuntu ]]; then
+      # The low-level tools refuse reverse dependencies instead of removing
+      # unrelated packages to satisfy a package-manager removal transaction.
+      DEBIAN_FRONTEND=noninteractive dpkg --purge "${old[@]}" || return 1
+    else
+      rpm -e "${old[@]}" || return 1
+    fi
+  fi
+  if [[ "${osFamily}" == ubuntu ]]; then
+    DEBIAN_FRONTEND=noninteractive apt-get -y --no-download --no-install-recommends \
+      -o DPkg::Use-Pty=0 -o DPkg::options::=--force-confdef -o DPkg::options::=--force-confold \
+      -o "Dir::Cache::archives=${cache}" install "$(full_package_spec)" || return 1
+  else
+    mapfile -t packages < <(find "${cache}" -maxdepth 1 -type f -name '*.rpm' | sort)
+    tdnf --disablerepo='*' install -y "${packages[@]}" || return 1
+  fi
+  [[ "$(modinfo -F version lustre)" == "${identity}" ]] || return 1
+  local vermagic
+  vermagic=$(modinfo -F vermagic lustre) || return 1
+  [[ "${vermagic%% *}" == "$(uname -r)" ]]
+)
+
 # ---- per-role flows ----
 
 # exec_csi_driver replaces the shell with the CSI driver binary passed as "$@".

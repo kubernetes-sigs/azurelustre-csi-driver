@@ -374,4 +374,63 @@ bash -c '
 assert_equal 42 "${result}" "loader package failure must still trigger a Kubernetes restart"
 [[ ! -e "${startup_fixture}/loader-ready" ]] || fail "failed loader left a ready marker"
 
+function run_prepared_package_failure() (
+  local failure="$1" expected_calls="$2" expected_result="$3"
+  local package_log="${startup_fixture}/package-calls"
+  local osFamily=ubuntu
+  function client_package_cache() { echo "${startup_fixture}"; }
+  function lustre_modules_loaded() { [[ "${failure}" == resident ]]; }
+  function verify_client_package_cache() {
+    echo cache >> "${package_log}"
+    [[ "${failure}" != cache ]]
+  }
+  function installed_client_packages() {
+    echo 'amlfs-lustre-client-2.16.1-1-gaaaaaaa'
+    echo 'lustre-client-2.16.1-1-gaaaaaaa'
+  }
+  function dpkg() {
+    [[ "${*: -2}" == 'amlfs-lustre-client-2.16.1-1-gaaaaaaa lustre-client-2.16.1-1-gaaaaaaa' ]] ||
+      fail "package removal lost its exact allowlist"
+    if [[ "$1" == --no-act ]]; then
+      echo check >> "${package_log}"
+      [[ "${failure}" != check ]]
+    else
+      [[ "$1" == --purge ]] || fail "unexpected dpkg mutation"
+      echo remove >> "${package_log}"
+      [[ "${failure}" != remove ]]
+    fi
+  }
+  function apt-get() {
+    [[ " $* " == *" --no-download "* ]] || fail "activation installer permits network access"
+    echo install >> "${package_log}"
+    [[ "${failure}" != install ]]
+  }
+  function modinfo() {
+    if [[ "$2" == version ]]; then
+      echo verify >> "${package_log}"
+      if [[ "${failure}" == version ]]; then
+        echo wrong-version
+      else
+        wanted_module_version
+      fi
+    else
+      uname -r
+    fi
+  }
+  : > "${package_log}"
+  local result=0
+  install_prepared_client "$(wanted_module_version)" >/dev/null 2>&1 || result=$?
+  assert_equal "${expected_result}" "${result}" "prepared install failure propagation at ${failure}"
+  assert_equal "${expected_calls}" "$(tr '\n' ' ' < "${package_log}")" "mutation ordering at ${failure}"
+  rm "${package_log}"
+)
+
+run_prepared_package_failure resident "" 1
+run_prepared_package_failure cache "cache " 1
+run_prepared_package_failure check "cache check " 1
+run_prepared_package_failure remove "cache check remove " 1
+run_prepared_package_failure install "cache check remove install " 1
+run_prepared_package_failure version "cache check remove install verify " 1
+run_prepared_package_failure none "cache check remove install verify " 0
+
 echo "Entrypoint package, termination and cleanup-startup safety checks passed."
