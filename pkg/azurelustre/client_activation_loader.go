@@ -18,8 +18,11 @@ package azurelustre
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,15 +35,19 @@ import (
 )
 
 const (
-	loaderPrepareRole = "loader-prepare"
-	loaderResumeRole  = "loader-resume"
-	loaderVerifyRole  = "loader-verify"
-	loaderInstallRole = "loader-install"
-	loaderRuntimeRole = "loader-runtime"
+	loaderPrepareRole          = "loader-prepare"
+	loaderResumeRole           = "loader-resume"
+	loaderVerifyRole           = "loader-verify"
+	loaderInstallRole          = "loader-install"
+	loaderRuntimeRole          = "loader-runtime"
+	loaderBootstrapPrepareRole = "loader-bootstrap-prepare"
+	loaderBootstrapRestoreRole = "loader-bootstrap-restore"
+	bootstrapIntentFile        = "bootstrap-intent.json"
+	lustreModuleName           = "lustre"
 )
 
 var activationModules = []string{
-	"lustre", "mgc", "mdc", "osc", "lov", "lmv", "fid", "fld",
+	lustreModuleName, "mgc", "mdc", "osc", "lov", "lmv", "fid", "fld",
 	"obdclass", "ptlrpc", "ptlrpc_gss", "lnet", "libcfs", "ksocklnd", "ko2iblnd", "lnet_selftest",
 }
 
@@ -54,6 +61,37 @@ type clientActivationLoader struct {
 	probe                  func(context.Context) error
 	permit                 func(context.Context, nodeActivationState, string) error
 	readPolicy             func() (*compatibilityPolicy, error)
+	bootstrapSnapshot      func(context.Context) (*clientBootstrapState, error)
+	checkBootstrap         func(*clientBootstrapState) error
+}
+
+type bootstrapModuleIdentity struct {
+	Version    string `json:"version"`
+	SrcVersion string `json:"srcVersion"`
+}
+
+type clientBootstrapState struct {
+	Identity      string                             `json:"identity"`
+	PackageDigest string                             `json:"packageDigest"`
+	Modules       map[string]bootstrapModuleIdentity `json:"modules"`
+}
+
+func (s *clientBootstrapState) validate(identity, target string) error {
+	if s.Identity != identity {
+		return errors.New("bootstrap belongs to another Pod, boot or target client")
+	}
+	if _, err := hex.DecodeString(s.PackageDigest); err != nil || len(s.PackageDigest) != sha256.Size*2 {
+		return errors.New("bootstrap package identity is invalid")
+	}
+	for _, module := range []string{"lnet", "ksocklnd", "mgc", lustreModuleName} {
+		if s.Modules[module].SrcVersion == "" {
+			return fmt.Errorf("bootstrap has no verified identity for %s", module)
+		}
+	}
+	if s.Modules[lustreModuleName].Version != target {
+		return errors.New("bootstrap packages do not contain the requested client")
+	}
+	return nil
 }
 
 // RunNodeClientLoader is the credential-free loader entry point. It never
@@ -125,6 +163,19 @@ func RunNodeClientLoader(ctx context.Context) error {
 		return errors.Join(runStartupCommand(cmd), g.modulesGone())
 	}
 	g.permit = g.waitPermission
+	g.bootstrapSnapshot = func(ctx context.Context) (*clientBootstrapState, error) {
+		return snapshotClientBootstrap(ctx, dir, identity, target)
+	}
+	g.checkBootstrap = func(state *clientBootstrapState) error {
+		digest, err := bootstrapPackageDigest(dir, target)
+		if err != nil {
+			return err
+		}
+		if digest != state.PackageDigest {
+			return errors.New("bootstrap package manifest changed after startup began")
+		}
+		return verifyBootstrapModules(state.Modules, "/proc/modules", "/sys/module")
+	}
 	worker, cancel := context.WithCancel(ctx)
 	g.working.Store(true)
 	heartbeatDone := make(chan struct{})
@@ -139,33 +190,8 @@ func RunNodeClientLoader(ctx context.Context) error {
 			klog.ErrorS(err, "could not clear loader readiness")
 		}
 	}()
-	request, err := readActivationFile[nodeActivationState](dir, activationRequestFile)
-	if err != nil {
+	if err := g.start(worker, target); err != nil {
 		return err
-	}
-	pending := request != nil && request.identity() == identity
-	source := g.loaded()
-	if !pending && (source == target || g.modulesGone() == nil) {
-		if err := g.run(worker, "loader-bootstrap", ""); err != nil {
-			return err
-		}
-		if g.loaded() != target {
-			return errors.New("bootstrap did not establish the requested resident client")
-		}
-	} else {
-		role := loaderPrepareRole
-		if pending {
-			if err := request.validate(); err != nil || request.Phase != activationSwitching {
-				return errors.New("invalid interrupted activation request")
-			}
-			role, source = loaderResumeRole, request.Source
-		}
-		if err := g.run(worker, role, source); err != nil {
-			return err
-		}
-		if err := writeActivationBytes(dir, activationPreparedFile, []byte(g.started)); err != nil {
-			return err
-		}
 	}
 	if err := writeActivationBytes(dir, "loader-ready", []byte(g.started)); err != nil {
 		return err
@@ -196,6 +222,204 @@ func RunNodeClientLoader(ctx context.Context) error {
 		}
 		if !waitForStartupPoll(worker, min(2*time.Second, reconcileInterval)) {
 			break
+		}
+	}
+	return nil
+}
+
+func (g *clientActivationLoader) start(ctx context.Context, target string) error {
+	request, err := readActivationFile[nodeActivationState](g.dir, activationRequestFile)
+	if err != nil {
+		return err
+	}
+	if request != nil && request.identity() == g.identity {
+		if err := request.validate(); err != nil || request.Phase != activationSwitching {
+			return errors.New("invalid interrupted activation request")
+		}
+		if err := g.run(ctx, loaderResumeRole, request.Source); err != nil {
+			return err
+		}
+		return writeActivationBytes(g.dir, activationPreparedFile, []byte(g.started))
+	}
+	bootstrap, err := readActivationFile[clientBootstrapState](g.dir, bootstrapIntentFile)
+	if err != nil {
+		return err
+	}
+	if bootstrap != nil && bootstrap.Identity == g.identity {
+		return g.bootstrap(ctx, target, bootstrap)
+	}
+	if g.modulesGone() == nil {
+		return g.bootstrap(ctx, target, nil)
+	}
+	if bootstrap != nil {
+		return bootstrap.validate(g.identity, target)
+	}
+	source := g.loaded()
+	if source == "" {
+		return fmt.Errorf("resident Lustre/LNet modules have no client identity or owned bootstrap; "+
+			"preserving them for operator recovery. %s", activationGuidanceURL)
+	}
+	if source == target {
+		if err := g.run(ctx, "loader-bootstrap", ""); err != nil {
+			return err
+		}
+		return g.verifyRuntime(ctx, target)
+	}
+	if err := g.run(ctx, loaderPrepareRole, source); err != nil {
+		return err
+	}
+	return writeActivationBytes(g.dir, activationPreparedFile, []byte(g.started))
+}
+
+func (g *clientActivationLoader) bootstrap(ctx context.Context, target string, state *clientBootstrapState) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	if state == nil {
+		if err := removeActivationFile(g.dir, bootstrapIntentFile); err != nil {
+			return err
+		}
+		if err := g.run(ctx, loaderBootstrapPrepareRole, target); err != nil {
+			return err
+		}
+		// Package setup is not allowed to introduce an unrecorded resident stack.
+		if err := g.modulesGone(); err != nil {
+			return err
+		}
+		var err error
+		state, err = g.bootstrapSnapshot(ctx)
+		if err != nil {
+			return err
+		}
+		if err := state.validate(g.identity, target); err != nil {
+			return err
+		}
+		if err := writeActivationFile(g.dir, bootstrapIntentFile, state); err != nil {
+			return err
+		}
+	} else {
+		if err := state.validate(g.identity, target); err != nil {
+			return err
+		}
+		if err := g.checkBootstrap(state); err != nil {
+			return err
+		}
+		// A container restart loses installed packages, but not the Pod's cache.
+		if err := g.run(ctx, loaderBootstrapRestoreRole, target); err != nil {
+			return err
+		}
+		installed, err := g.bootstrapSnapshot(ctx)
+		if err != nil {
+			return err
+		}
+		if installed.Identity != state.Identity || installed.PackageDigest != state.PackageDigest ||
+			!maps.Equal(installed.Modules, state.Modules) {
+			return errors.New("restored bootstrap packages do not match the original artifacts")
+		}
+	}
+	if err := g.checkBootstrap(state); err != nil {
+		return err
+	}
+	if err := g.run(ctx, loaderRuntimeRole, "load"); err != nil {
+		return err
+	}
+	if err := g.verifyRuntime(ctx, target); err != nil {
+		return err
+	}
+	if err := g.checkBootstrap(state); err != nil {
+		return err
+	}
+	return removeActivationFile(g.dir, bootstrapIntentFile)
+}
+
+func bootstrapPackageDigest(dir, target string) (string, error) {
+	kernel, err := os.ReadFile("/proc/sys/kernel/osrelease")
+	if err != nil {
+		return "", err
+	}
+	raw, err := readActivationBytes(dir, filepath.Join("packages", target, strings.TrimSpace(string(kernel)), "SHA256SUMS"))
+	if err != nil {
+		return "", err
+	}
+	digest := sha256.Sum256(raw)
+	return hex.EncodeToString(digest[:]), nil
+}
+
+func snapshotClientBootstrap(ctx context.Context, dir, identity, target string) (*clientBootstrapState, error) {
+	digest, err := bootstrapPackageDigest(dir, target)
+	if err != nil {
+		return nil, err
+	}
+	kernel, err := os.ReadFile("/proc/sys/kernel/osrelease")
+	if err != nil {
+		return nil, err
+	}
+	state := &clientBootstrapState{
+		Identity: identity, PackageDigest: digest, Modules: map[string]bootstrapModuleIdentity{},
+	}
+	attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	for _, module := range activationModules {
+		// #nosec G204 -- module comes only from the fixed activationModules allowlist; no shell is used.
+		raw, err := exec.CommandContext(attempt, "modinfo", module).Output()
+		if err != nil {
+			if attempt.Err() != nil {
+				return nil, attempt.Err()
+			}
+			// Optional transports may not be packaged for this kernel.
+			continue
+		}
+		fields := map[string]string{}
+		for line := range strings.SplitSeq(string(raw), "\n") {
+			key, value, ok := strings.Cut(line, ":")
+			if ok {
+				fields[key] = strings.TrimSpace(value)
+			}
+		}
+		moduleKernel, _, _ := strings.Cut(fields["vermagic"], " ")
+		if moduleKernel != strings.TrimSpace(string(kernel)) || fields["srcversion"] == "" {
+			return nil, fmt.Errorf("module %s has no verified build identity for this kernel", module)
+		}
+		state.Modules[module] = bootstrapModuleIdentity{Version: fields["version"], SrcVersion: fields["srcversion"]}
+	}
+	return state, state.validate(identity, target)
+}
+
+func verifyBootstrapModules(expected map[string]bootstrapModuleIdentity, procModules, moduleDir string) error {
+	raw, err := readActivationBytes(filepath.Dir(procModules), filepath.Base(procModules))
+	if err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(moduleDir)
+	if err != nil {
+		return err
+	}
+	defer closeActivationRoot(root)
+	resident := map[string]bool{}
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		if fields := strings.Fields(line); len(fields) > 0 {
+			resident[fields[0]] = true
+		}
+	}
+	for _, module := range activationModules {
+		_, err := root.Stat(module)
+		if errors.Is(err, os.ErrNotExist) && !resident[module] {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("cannot verify resident module %s: %w", module, err)
+		}
+		want, ok := expected[module]
+		if !ok || want.SrcVersion == "" {
+			return fmt.Errorf("resident module %s was not part of this bootstrap", module)
+		}
+		source, err := root.ReadFile(filepath.Join(module, "srcversion"))
+		if err != nil || strings.TrimSpace(string(source)) != want.SrcVersion {
+			return fmt.Errorf("resident module %s does not match the bootstrap build", module)
+		}
+		version, err := root.ReadFile(filepath.Join(module, "version"))
+		if (err != nil && (!errors.Is(err, os.ErrNotExist) || want.Version != "")) ||
+			strings.TrimSpace(string(version)) != want.Version {
+			return fmt.Errorf("resident module %s does not match the bootstrap version", module)
 		}
 	}
 	return nil

@@ -398,6 +398,7 @@ function run_prepared_package_failure() (
   local osFamily=ubuntu
   function client_package_cache() { echo "${startup_fixture}"; }
   function lustre_modules_loaded() { [[ "${failure}" == resident ]]; }
+  function compgen() { return 1; }
   function verify_client_package_cache() {
     echo cache >> "${package_log}"
     [[ "${failure}" != cache ]]
@@ -450,5 +451,96 @@ run_prepared_package_failure remove "cache check remove " 1
 run_prepared_package_failure install "cache check remove install " 1
 run_prepared_package_failure version "cache check remove install verify " 1
 run_prepared_package_failure none "cache check remove install verify " 0
+
+function run_bootstrap_restore_scenario() (
+  local osFamily="$1" scenario="$2" expected_calls="$3" expected_result="$4"
+  local package_log="${startup_fixture}/bootstrap-calls"
+  function client_package_cache() { echo "${startup_fixture}"; }
+  function verify_client_package_cache() {
+    echo cache >> "${package_log}"
+    [[ "${scenario}" != "damaged cache" ]]
+  }
+  function restore_cached_client_keys() { echo keys >> "${package_log}"; }
+  function installed_client_packages() {
+    case "${scenario}" in
+      "foreign packages") echo lustre-client-previous ;;
+      "same packages"|"interrupted dpkg") echo lustre-client-current ;;
+      *) : ;;
+    esac
+  }
+  function find() { echo /cached/client-package; }
+  function dpkg-deb() {
+    [[ "$*" == "-f /cached/client-package Package" ]] || fail "unexpected archive inspection"
+    echo lustre-client-current
+  }
+  function rpm() {
+    [[ "$*" == "-qp --queryformat %{NAME} /cached/client-package" ]] || fail "bootstrap must not erase packages"
+    echo lustre-client-current
+  }
+  function compgen() { [[ "${scenario}" == "interrupted dpkg" ]]; }
+  function dpkg() {
+    [[ "$*" == "--force-confdef --force-confold --configure -a" ]] || fail "bootstrap must not purge packages"
+    echo repair >> "${package_log}"
+  }
+  function apt-get() {
+    [[ " $* " == *" --no-download "* && " $* " == *" --no-remove "* ]] || fail "unsafe bootstrap APT options"
+    echo install >> "${package_log}"
+    [[ "${scenario}" != "install failure" ]]
+  }
+  function tdnf() {
+    [[ "$1" == '--disablerepo=*' && "$2" == install ]] || fail "bootstrap must only install cached RPMs"
+    echo install >> "${package_log}"
+    [[ "${scenario}" != "install failure" ]]
+  }
+  function modinfo() {
+    if [[ "$2" == version ]]; then
+      echo verify >> "${package_log}"
+      wanted_module_version
+    else
+      uname -r
+    fi
+  }
+  : > "${package_log}"
+  local result=0
+  restore_bootstrap_client "$(wanted_module_version)" >/dev/null 2>&1 || result=$?
+  assert_equal "${expected_result}" "${result}" "bootstrap restore result for ${osFamily}/${scenario}"
+  assert_equal "${expected_calls}" "$(tr '\n' ' ' < "${package_log}")" "bootstrap restore ordering for ${osFamily}/${scenario}"
+  rm "${package_log}"
+)
+
+for flavor in ubuntu azurelinux; do
+  run_bootstrap_restore_scenario "${flavor}" "fresh container" "cache keys install verify " 0
+  run_bootstrap_restore_scenario "${flavor}" "same packages" "cache keys install verify " 0
+  run_bootstrap_restore_scenario "${flavor}" "foreign packages" "cache keys " 1
+  run_bootstrap_restore_scenario "${flavor}" "damaged cache" "cache " 1
+  run_bootstrap_restore_scenario "${flavor}" "install failure" "cache keys install " 1
+done
+run_bootstrap_restore_scenario ubuntu "interrupted dpkg" "cache keys repair install verify " 0
+
+# Exercise the real load sequence with inert commands, including errexit.
+for fault in fail recover; do
+  result=0
+  bash -c '
+    source "$1/pkg/azurelustreplugin/entrypoint.sh"
+    set +o xtrace
+    function modprobe() { echo "$2" >> "$fixture"; }
+    function timeout() {
+      if [[ "$*" == "10 lnetctl lnet configure" && "$fault" == fail ]]; then return 42; fi
+      return 0
+    }
+    function add_net_interfaces() { :; }
+    fixture="$2"
+    fault="$3"
+    load_lnet
+  ' bash "${PKG_ROOT}" "${startup_fixture}/bootstrap-modules" "${fault}" >/dev/null 2>&1 || result=$?
+  if [[ "${fault}" == fail ]]; then
+    assert_equal 42 "${result}" "LNet setup interruption must propagate"
+    assert_equal "lnet ksocklnd " "$(tr '\n' ' ' < "${startup_fixture}/bootstrap-modules")" "failure must occur before Lustre insertion"
+  else
+    assert_equal 0 "${result}" "retry must complete the original load sequence"
+    assert_equal "lnet ksocklnd mgc lustre " "$(tr '\n' ' ' < "${startup_fixture}/bootstrap-modules")" "retry must reach Lustre insertion"
+  fi
+  rm "${startup_fixture}/bootstrap-modules"
+done
 
 echo "Entrypoint package, termination and cleanup-startup safety checks passed."

@@ -397,6 +397,14 @@ function prepare_depmod_stub() {
   fi
 }
 
+function repair_dpkg_journal() {
+  if compgen -G '/var/lib/dpkg/updates/[0-9]*' >/dev/null; then
+    if ! DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold --configure -a; then
+      echo "$(date -u) dpkg recovery left pending configuration; allowing APT to resolve the requested packages and dependencies."
+    fi
+  fi
+}
+
 # install_pkg runs the OS-native package installer for the given package(s).
 function install_pkg() {
   if [[ "${osFamily}" == "azurelinux" ]]; then
@@ -405,12 +413,8 @@ function install_pkg() {
     local -a supervised_options=(-o DPkg::Use-Pty=0)
     if [[ "${AZURELUSTRE_CSI_ROLE:-}" == driver-utils || "${AZURELUSTRE_CSI_ROLE:-}" == loader-bootstrap ]]; then
       # APT's PTY child starts a new session, escaping the worker's group kill.
-      if compgen -G '/var/lib/dpkg/updates/[0-9]*' >/dev/null; then
-        # A killed transaction leaves a journal that APT will refuse to open.
-        if ! DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold --configure -a; then
-          echo "$(date -u) dpkg recovery left pending configuration; allowing APT to resolve the requested packages and dependencies."
-        fi
-      fi
+      # A killed transaction leaves a journal that APT will refuse to open.
+      repair_dpkg_journal
     fi
     # grub issue
     # https://stackoverflow.com/questions/40748363/virtual-machine-apt-get-grub-issue/40751712
@@ -673,9 +677,12 @@ function install_prepared_client() (
   verify_client_package_cache "${identity}" || return 1
   select_client_identity "${identity}" || return 1
   restore_cached_client_keys "${identity}" || return 1
+  if [[ "${osFamily}" == ubuntu ]]; then
+    repair_dpkg_journal
+  fi
   check_client_package_removal || return 1
   installed=$(installed_client_packages) || return 1
-  local -a old=() packages=()
+  local -a old=()
   if [[ -n "${installed}" ]]; then
     mapfile -t old <<<"${installed}"
     if [[ "${osFamily}" == ubuntu ]]; then
@@ -686,9 +693,16 @@ function install_prepared_client() (
       rpm -e "${old[@]}" || return 1
     fi
   fi
+  install_client_archives "${cache}" "${identity}"
+)
+
+function install_client_archives() {
+  local cache="$1" identity="$2" vermagic
+  local -a packages=()
   if [[ "${osFamily}" == ubuntu ]]; then
+    repair_dpkg_journal
     mapfile -t packages < <(find "${cache}" -maxdepth 1 -type f -name '*.deb' | sort)
-    DEBIAN_FRONTEND=noninteractive apt-get -y --no-download --no-install-recommends \
+    DEBIAN_FRONTEND=noninteractive apt-get -y --no-download --no-remove --no-install-recommends \
       -o DPkg::Use-Pty=0 -o DPkg::options::=--force-confdef -o DPkg::options::=--force-confold \
       -o "Dir::Cache::archives=${cache}" install "${packages[@]}" || return 1
   else
@@ -696,9 +710,42 @@ function install_prepared_client() (
     tdnf --disablerepo='*' install -y "${packages[@]}" || return 1
   fi
   [[ "$(modinfo -F version lustre)" == "${identity}" ]] || return 1
-  local vermagic
   vermagic=$(modinfo -F vermagic lustre) || return 1
   [[ "${vermagic%% *}" == "$(uname -r)" ]]
+}
+
+# Only the Go loader's identity/artifact-checked bootstrap resume invokes this.
+# Restore the container filesystem without purging packages or touching modules.
+function restore_bootstrap_client() (
+  local identity="$1" cache installed package archive name
+  cache=$(client_package_cache "${identity}") || return 1
+  verify_client_package_cache "${identity}" || return 1
+  select_client_identity "${identity}" || return 1
+  restore_cached_client_keys "${identity}" || return 1
+  installed=$(installed_client_packages) || return 1
+  local -a archives=() names=()
+  if [[ "${osFamily}" == ubuntu ]]; then
+    mapfile -t archives < <(find "${cache}" -maxdepth 1 -type f -name '*.deb' | sort)
+  else
+    mapfile -t archives < <(find "${cache}" -maxdepth 1 -type f -name '*.rpm' | sort)
+  fi
+  [[ ${#archives[@]} -gt 0 ]] || return 1
+  for archive in "${archives[@]}"; do
+    if [[ "${osFamily}" == ubuntu ]]; then
+      name=$(dpkg-deb -f "${archive}" Package) || return 1
+    else
+      name=$(rpm -qp --queryformat '%{NAME}' "${archive}") || return 1
+    fi
+    names+=("${name}")
+  done
+  while IFS= read -r package; do
+    [[ -z "${package}" ]] && continue
+    if [[ " ${names[*]} " != *" ${package} "* ]]; then
+      echo "Refusing bootstrap restoration over unrelated client package ${package}." >&2
+      return 1
+    fi
+  done <<<"${installed}"
+  install_client_archives "${cache}" "${identity}"
 )
 
 function install_cached_client_utils() (
@@ -858,7 +905,7 @@ function main() {
   fi
   detect_os_family
   case "${role}" in
-    loader-install|loader-verify|loader-prepare|loader-resume) ;;
+    loader-install|loader-verify|loader-prepare|loader-resume|loader-bootstrap-restore) ;;
     *) update_ca_trust ;;
   esac
 
@@ -873,6 +920,13 @@ function main() {
   case "${role}" in
     loader)     run_loader ;;
     loader-bootstrap) install_lustre_client "full"; load_lnet ;;
+    loader-bootstrap-prepare)
+      validate_client_version
+      setup_pmc_repo
+      prepare_client_packages "$(wanted_module_version)"
+      install_prepared_client "$(wanted_module_version)"
+      ;;
+    loader-bootstrap-restore) restore_bootstrap_client "${AZURELUSTRE_ACTIVATION_CLIENT:?}" ;;
     loader-prepare|loader-resume) prepare_loader_activation_packages ;;
     loader-verify)
       verify_client_package_cache "${AZURELUSTRE_ACTIVATION_CLIENT:?}"

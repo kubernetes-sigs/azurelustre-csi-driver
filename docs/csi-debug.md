@@ -67,6 +67,24 @@ lives beside the status-controller election lock, not the node-fact Leases.
 Missing or corrupt coordination state fails closed and needs investigation.
 Do not manually uncordon a switching or failed node to bypass the gate.
 
+### Interrupted cold startup
+
+A loader restart can finish its own interrupted cold startup, including a failure
+after LNet loads but before Lustre loads. A Pod-private bootstrap record binds
+that attempt to the boot, Pod, requested client and cached package artifacts.
+The loader restores only those artifacts and checks resident module identities;
+it does not unload modules to recover startup. Completion requires the exact
+resident client and a healthy runtime.
+
+Keep the existing Pod while investigating a startup interruption: replacing it
+loses the private recovery record and package cache. If logs report unowned
+resident modules, mismatched artifacts or module identities, recovery stops
+instead of guessing ownership. Without a supported, healthy resident Lustre
+client, new mounts remain blocked while CSI cleanup stays available. Do not
+fabricate or edit the record, or force module removal. Inspect loader logs and
+coordinate application maintenance before rebooting or replacing the affected
+node.
+
 ## Driver Readiness and Health Issues
 
 > **Node pod container model (read this first).** Each `csi-azurelustre-node`
