@@ -43,12 +43,12 @@ logical increments are:
 
 | Commit | Need | Primary reading |
 | --- | --- | --- |
-| `2d20dc90` | Do not begin a disruptive switch while package retrieval can still fail | Offline preparation in [entrypoint.sh](../pkg/azurelustreplugin/entrypoint.sh) and the [native package verifier](../test/deploy/verify-native-client-packages.sh) |
-| `3d6432ef` | Multiple flavors or controller failover must not oversubscribe activation | [Reservation and fencing](../pkg/azurelustre/node_activation_budget.go) and [race tests](../pkg/azurelustre/node_activation_budget_test.go) |
-| `95e9284c` | Join preparation, natural workload completion, authorization, switching, and recovery | [Cluster controller](../pkg/azurelustre/node_activation_controller.go), [node broker](../pkg/azurelustre/node_activation.go), and [loader](../pkg/azurelustre/client_activation_loader.go) |
-| `e3e742a8` | A loader restart after inserting only part of the initial stack must recover safely | Bootstrap intent and artifact checks in [loader code and tests](../pkg/azurelustre/client_activation_loader_test.go), plus [startup-state helpers](../pkg/azurelustreplugin/startupState.sh) |
+| `fa2929aa` | Do not begin a disruptive switch while package retrieval can still fail | Offline preparation in [entrypoint.sh](../pkg/azurelustreplugin/entrypoint.sh) and the [native package verifier](../test/deploy/verify-native-client-packages.sh) |
+| `c6f70319` | Multiple flavors or controller failover must not oversubscribe activation | [Reservation and fencing](../pkg/azurelustre/node_activation_budget.go) and [race tests](../pkg/azurelustre/node_activation_budget_test.go) |
+| `e58aca7a` | Join preparation, natural workload completion, authorization, switching, and recovery | [Cluster controller](../pkg/azurelustre/node_activation_controller.go), [node broker](../pkg/azurelustre/node_activation.go), and [loader](../pkg/azurelustre/client_activation_loader.go) |
+| `daf6c98c` | A loader restart after inserting only part of the initial stack must recover safely | Bootstrap intent and artifact checks in [loader code and tests](../pkg/azurelustre/client_activation_loader_test.go), plus [startup-state helpers](../pkg/azurelustreplugin/startupState.sh) |
 
-The recovery merge is `7cb8383f`. Compare `7cb8383f..e3e742a8` for these
+The recovery merge is `89cc685c`. Compare `89cc685c..daf6c98c` for these
 increments: 40 non-vendor files, 4,232 additions and 37 deletions. For the
 complete feature, compare the actual `development` base to the candidate.
 Comparing the old published head directly to the candidate also includes
@@ -196,6 +196,21 @@ It ran on Ubuntu 24.04 (`6.8.0-1073-azure`) and Azure Linux 3
 (`6.6.161.1-1.azl3`), amd64. Client A was `2.17.0_24_gf517bc4`;
 client B was `2.17.0_28_gc7c975e`.
 
+Before publication, an approved email-privacy repair changed only unpublished
+commit metadata and the corresponding parent IDs. Each original file tree,
+commit message, author/committer name and timestamp was preserved. The as-built
+identities in the receipts map to the review branch as follows:
+
+| As-built identity in qualification receipts | Equivalent review commit | Identical Git tree |
+| --- | --- | --- |
+| Candidate `e3e742a8c1beb8f41d948a42d4c572fe3458cd77` | `daf6c98c471a9041f3107110efa08a03ec06f013` | `35e4ff77e6bf11fd3fbe36185d1f8abb18e5fbf7` |
+| Baseline `95e9284c114b28329ffa9c951470b92472f30153` | `e58aca7a423956c823bb5bce4e97da6f82f2e7c5` | `cae24ccf8b5a79b312104c973230e348e6ef18c0` |
+
+Use the review commits for Git comparisons. The as-built IDs remain historical
+image/evidence identifiers, not commits to fetch from this branch. This mapping
+does not claim that images were rebuilt or native tests rerun after the metadata
+repair. Later reviewer-documentation commits do not change runtime source.
+
 | Behavior | Observed result | Boundary on the claim |
 | --- | --- | --- |
 | Ordinary startup and post-recovery mounts | Real checksum/progress I/O on all three workers | These two OS/kernel combinations, not every supported kernel |
@@ -263,7 +278,7 @@ unqualified?
 
 ## File map
 
-This inventory covers all **71 non-vendor feature files** at `e3e742a8` against
+This inventory covers all **71 non-vendor feature files** at `daf6c98c` against
 the recovered `development` base. The guide itself and subsequent prose/comment
 corrections are reviewer material, not additional runtime behavior.
 
