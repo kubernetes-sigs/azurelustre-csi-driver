@@ -27,7 +27,12 @@ RUN chmod +x "/app/azurelustreplugin" \
   && chmod +x "/app/start.sh" \
   && chmod +x "/app/readinessProbe.sh"
 
-RUN apt-get update && \
+ARG UBUNTU_BUILD_MIRROR
+RUN if [ -n "$UBUNTU_BUILD_MIRROR" ]; then \
+      export APT_CONFIG=/tmp/build-apt.conf && \
+      bash -ec '. /app/useAzureAptMirror.sh; configure_build_mirror "$UBUNTU_BUILD_MIRROR" /tmp/build-apt' > "$APT_CONFIG"; \
+    fi && \
+  apt-get update && \
   apt-get upgrade -y && \
   DEBIAN_FRONTEND=noninteractive apt-get install -y \
     gpg curl ca-certificates iproute2 kmod && \

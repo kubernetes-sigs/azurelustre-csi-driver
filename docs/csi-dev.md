@@ -245,6 +245,25 @@ az acr task create --name purge-old-images \
 Note: This builds images from the local Dockerfile for development and testing.
 Production images are built through DALEC (see below).
 
+#### Ubuntu build mirror
+
+Local Docker builds use the base image's APT sources by default. To build the
+driver and all amd64 images locally, using Azure's mirror for the Ubuntu images:
+
+```sh
+make container UBUNTU_BUILD_MIRROR=http://azure.archive.ubuntu.com/ubuntu/
+```
+
+For a single Ubuntu image, run `make quicklustre` first, then pass the same
+setting to `make docker-build-jammy` or `make docker-build-noble`.
+
+Supply a repository URL that serves the base, updates, backports, and security suites for the target
+architecture. For Noble on ARM64, use `http://azure.ports.ubuntu.com/ubuntu-ports/`
+to select Azure. Do not include credentials in a Docker build argument.
+The build uses the specified mirror without probing or switching. The finished
+image retains its original APT sources, and node startup still selects its own
+mirrors. Azure Linux and production DALEC builds are unaffected.
+
 &nbsp;
 
 ## DALEC image builds

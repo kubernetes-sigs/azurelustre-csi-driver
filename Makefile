@@ -63,6 +63,7 @@ ALL_FLAVORS := $(AMD64_ONLY_FLAVORS) $(ALL_ARCHES_FLAVORS)
 SRC_IMAGE_jammy := ubuntu:22.04
 SRC_IMAGE_noble := ubuntu:24.04
 SRC_IMAGE_azurelinux3 := mcr.microsoft.com/azurelinux/base/core:3.0
+export UBUNTU_BUILD_MIRROR ?=
 
 # Per-flavor Dockerfile override. Defaults to the shared Dockerfile.
 DOCKERFILE = ./pkg/azurelustreplugin/Dockerfile
@@ -175,7 +176,8 @@ check-flavor = $(if $(filter $1,$(FLAVORS)),,$(error '$1' is not a known flavor 
 
 docker-build-%: FORCE
 	$(call check-flavor,$*)
-	docker build --platform=linux/$(ARCH) -t $(IMAGE_TAG)-$* --build-arg srcImage=$(SRC_IMAGE_$*) --output=type=docker -f $(call dockerfile-for,$*) .
+	docker build --platform=linux/$(ARCH) -t $(IMAGE_TAG)-$* --build-arg srcImage=$(SRC_IMAGE_$*) \
+		$(if $(filter jammy noble,$*),--build-arg UBUNTU_BUILD_MIRROR) --output=type=docker -f $(call dockerfile-for,$*) .
 
 .PHONY: push
 push: $(addprefix push-,$(FLAVORS))

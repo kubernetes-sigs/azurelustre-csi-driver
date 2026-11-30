@@ -15,8 +15,8 @@
 # limitations under the License.
 
 function write_ubuntu_sources() {
-  local suite="$1" archive="$2" security="$3"
-  cat > /etc/apt/sources.list.d/ubuntu.sources <<EOF
+  local suite="$1" archive="$2" security="$3" apt_dir="${4:-/etc/apt}"
+  cat > "${apt_dir}/sources.list.d/ubuntu.sources" <<EOF
 Types: deb
 URIs: ${archive}
 Suites: ${suite} ${suite}-updates ${suite}-backports
@@ -30,10 +30,26 @@ Components: main restricted universe multiverse
 Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 EOF
   # Jammy also ships these Ubuntu repos in sources.list. Leave other entries alone.
-  if [[ "${suite}" == jammy && -f /etc/apt/sources.list ]]; then
+  if [[ "${suite}" == jammy && -f "${apt_dir}/sources.list" ]]; then
     sed -i -e '\|^deb http://archive\.ubuntu\.com/ubuntu/ jammy|d' \
-      -e '\|^deb http://security\.ubuntu\.com/ubuntu/ jammy-security |d' /etc/apt/sources.list
+      -e '\|^deb http://security\.ubuntu\.com/ubuntu/ jammy-security |d' "${apt_dir}/sources.list"
   fi
+}
+
+# Point build-time APT at a private copy of the sources, not the image's runtime configuration.
+function configure_build_mirror() {
+  local mirror="$1" dir="$2"
+  if [[ ! "${mirror}" =~ ^https?://[^/[:space:]]+(/[^[:space:]]*)?$ ]]; then
+    echo "Error: UBUNTU_BUILD_MIRROR must be a single HTTP or HTTPS repository URL." >&2
+    return 1
+  fi
+  # shellcheck disable=SC1091 # The base image supplies its Ubuntu release codename.
+  source /etc/os-release
+  mkdir -p "${dir}"
+  cp -a /etc/apt/sources.list* "${dir}/"
+  write_ubuntu_sources "${VERSION_CODENAME:?}" "${mirror}" "${mirror}" "${dir}"
+  printf 'Dir::Etc::sourcelist "%s/sources.list";\nDir::Etc::sourceparts "%s/sources.list.d";\n' "${dir}" "${dir}"
+  echo 'APT::Update::Error-Mode "any";'
 }
 
 function run_with_timeout() {

@@ -122,8 +122,6 @@ Both `lustre-loader` and `azurelustre` acquire and install packages during start
 The node pods use `hostNetwork: true` and `dnsPolicy: Default`, so downloads use
 the node's network and resolver, not cluster DNS. Their APT configuration, package
 databases and caches are separate container filesystems, not host directories.
-Image builds use the base image's Ubuntu sources without running the mirror
-selector; mirror configuration and selection happen only at container startup.
 
 Each Ubuntu node container tries Azure first, then the appropriate Canonical hostname:
 

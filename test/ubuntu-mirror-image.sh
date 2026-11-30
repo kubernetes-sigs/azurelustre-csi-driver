@@ -49,6 +49,13 @@ for image in "$@"; do
         https://extra.invalid/repo/dists/stable/InRelease https://other.invalid/apt/dists/stable/InRelease \
         | sort | diff -u - /tmp/actual
     }
+
+    apt-get --print-uris update > /tmp/original-uris
+    build_mirror=http://build.invalid/ubuntu/
+    configure_build_mirror "$build_mirror" /tmp/build-apt > /tmp/build-apt.conf
+    APT_CONFIG=/tmp/build-apt.conf check_uris "$build_mirror" "$build_mirror"
+    apt-get --print-uris update | diff -u /tmp/original-uris -
+
     # With networking disabled, neither probe passes and APT gets the Azure URLs.
     /app/useAzureAptMirror.sh
     check_uris "$azure" "$azure"
