@@ -355,25 +355,34 @@ resident Lustre/LNet modules or unconfiguring LNet. This applies during startup
 and normal operation, whether the node is busy or idle. A container restart does
 not establish that the host's modules are safe to remove.
 
-The replacement loader installs its configured packages and runs `modprobe`,
-which leaves already loaded modules in place. If the resident client differs
-from the installed client, startup logs both versions. Existing mounts continue
-using the resident module. A new pod image, successful package installation, or
-zero module reference count does not prove that the desired client is active.
-Only explicitly qualified driver/tools/module combinations should be used.
+The replacement loader preserves an existing runtime. In cleanup-capable mode,
+it prepares the configured target separately from the coordinated activation
+transaction. Existing mounts continue using the resident module while activation
+waits. A new pod image, successful package installation, or zero module reference
+count does not prove that the desired client is active. Only explicitly qualified
+driver/tools/module combinations should be used.
 
 Package-install recovery also preserves resident Lustre/LNet modules and their packages, even
 when idle or different from the requested client. It removes conflicting
-packages only when no Lustre/LNet modules remain. An incompatible resident
-client or unresolved package conflict may require the approved node lifecycle
-procedure below; an install failure does not authorize module replacement.
+packages only when no Lustre/LNet modules remain. An install failure does not
+authorize module replacement. Owned interrupted cold bootstrap has a separate,
+identity-bound cached recovery path; an unknown partial stack fails closed.
 
-There is no steady-state idle activation loop yet. Draining a node and deleting
-its CSI pod alone is not a reliable way to activate a different client. Use an
-approved node restart/replacement procedure, such as a supported
+[Coordinated client activation](#client-activation-and-pausing-workloads) can
+switch clients without rebooting after visible Lustre mounts are gone, subject
+to fresh policy authorization, a cluster-wide reservation and owned cordon.
+It does not evict workloads or force unmounts. An identified unsupported source
+can be drained toward a supported target, but cannot be used for recovery unless
+currently supported.
+
+Draining a node and deleting its CSI pod alone is not an activation protocol.
+For legacy startup or an unresolved runtime/recovery failure, use an approved
+node restart/replacement procedure when required, such as a supported
 [AKS node-image upgrade](https://learn.microsoft.com/azure/aks/node-image-upgrade),
 and verify the loaded version afterward. Do not force module removal or bypass
-workload shutdown, unmount, or disruption protections.
+workload shutdown, unmount, or disruption protections. See the
+[design and reviewer guide](csi-upgrade-review.md) for the ownership and recovery
+boundaries.
 
 A signal interrupts the loader's idle `wait` promptly. Bash can defer the
 handler while a foreground command such as `tdnf` or `apt` is running, so

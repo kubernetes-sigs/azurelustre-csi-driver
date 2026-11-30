@@ -86,9 +86,12 @@ Or from local chart:
 
 The built-in loader preserves resident modules on termination, including when
 idle. A completed pod rollout therefore does not guarantee that a newer client
-module is active. When a different module must become active, use a supported
-node lifecycle operation and verify the loaded version. Do not use
-`kubectl rollout restart` as a module-activation mechanism.
+module is active. Cleanup-capable nodes use
+[coordinated client activation](#coordinated-client-activation) to switch after
+workloads finish and visible Lustre mounts are gone. Verify the loaded version,
+not just rollout completion. Supported node lifecycle operations remain a
+separate maintenance/recovery option; `kubectl rollout restart` alone is not a
+module-activation mechanism.
 
 For deliberate template staging, set `--set node.updateStrategy.type=OnDelete`.
 Existing pods then retain their current revision until replaced, while new
@@ -157,7 +160,8 @@ starts, neither a timeout nor leader failover frees the slot or uncordons the
 node without fresh evidence of a healthy supported runtime. Failed nodes retain
 their slot. Pre-existing external cordons are always preserved.
 
-See [workload pause and recovery guidance](../docs/csi-debug.md#client-activation-and-pausing-workloads).
+See [workload pause and recovery guidance](../docs/csi-debug.md#client-activation-and-pausing-workloads)
+and the [design and reviewer guide](../docs/csi-upgrade-review.md).
 Do not delete the activation annotations or the exclusive-namespace activation
 Lease while requests are active. The controller fails closed if coordination
 state is missing or inconsistent.
@@ -409,8 +413,12 @@ resources and uses Lease-based leader election. To enable admission safely:
 
 1. Configure desired and approved immutable image digests, compatible clients,
    and `mountAdmission.capabilityEnabled: true` while leaving `enforce: false`.
-2. Activate the staged node DaemonSet revision through the intended node
-   lifecycle and verify current, allowed `AzureLustreNodeStatus` resources.
+2. With the default `RollingUpdate`, wait for the intended node DaemonSet
+   revision and verify current, allowed `AzureLustreNodeStatus` resources.
+   If `OnDelete` was explicitly selected, use the planned Pod replacement or
+   supported node lifecycle procedure to adopt the staged template. A changed
+   client target still requires coordinated activation or approved maintenance;
+   template adoption alone does not prove that the target module is running.
 3. Set `mountAdmission.enforce: true`; capable node pods observe the projected
    policy update without restarting.
 
