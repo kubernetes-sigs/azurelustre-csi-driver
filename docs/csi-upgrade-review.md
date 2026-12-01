@@ -1,5 +1,24 @@
 # Reviewing safe CSI and Lustre client upgrades
 
+## Current review snapshot
+
+The implementation and evidence snapshot below is
+[`15d37bf7`](https://github.com/jeffbearer/azurelustre-csi-driver/commit/15d37bf704d22438a70a636ca105a1ce47dce7da),
+published December 1, 2026. File counts describe that revision; use the PR's
+**Files changed** view for the live comparison.
+
+| Where to review | Comparison | Purpose |
+| --- | --- | --- |
+| [Implementation review #398](https://github.com/kubernetes-sigs/azurelustre-csi-driver/pull/398/files) | 81 non-vendor files against the vendor-only base | Primary code-review surface; review-only draft, not a merge target |
+| [Combined PR #382](https://github.com/kubernetes-sigs/azurelustre-csi-driver/pull/382) | 509 files against `development`, including 428 vendor files | Normal CI and eventual landing |
+
+Both PRs use the same feature branch. The
+[vendor-only base](https://github.com/kubernetes-sigs/azurelustre-csi-driver/tree/a438c7add9442733b54af182a5bd7f813fa8c4ad)
+is a temporary review scaffold, not an independently landable change: module
+verification removes unused packages until the consuming imports are present.
+Do not merge the review PR or the vendor base separately. Approvals on #398 do
+not automatically transfer to #382.
+
 ## Start here: the customer outcome
 
 Updating a CSI container must not tear down the host kernel runtime that is
@@ -13,6 +32,7 @@ This design separates **driver delivery** from **client activation**:
 | Compatible CSI driver rollout | Node plugin, loader, and userspace containers | Existing application mounts and I/O continue using the resident host runtime |
 | Coordinated client activation | Installed client packages and loaded kernel modules | No workload eviction or forced unmount; switch only after visible Lustre mounts have gone |
 | Explicit template staging | Desired DaemonSet template, with `OnDelete` | Existing node Pods keep their revision; adoption is deliberately deferred |
+| Guarded driver teardown | Driver resources after volume cleanup | Stop new activation grants; refuse removal while reservations or Node ownership remain |
 | Approved node maintenance | Node image, kernel, or failed runtime | Separate workload/disruption procedure; verify the actual runtime afterward |
 
 Preserving application I/O, rather than preserving the identity of every CSI
@@ -26,33 +46,41 @@ extension platform's manual/automatic upgrade or release rollback.
 
 ## Two reading paths
 
-For the complete design, read this guide in order, then inspect these boundaries:
+### Full implementation: six bounded passes
 
-1. [Host-runtime preservation and startup](#host-runtime-preservation-and-startup):
-   termination must not unload modules, and failed setup must not remove cleanup.
-2. [Facts and authority](#facts-and-authority):
-   desired versions are not evidence of the running client.
-3. [Coordinated activation](#coordinated-activation):
-   reservation, cordon ownership, no-mount proof, and restart recovery.
-4. [Evidence and remaining gates](#evidence-and-remaining-gates), followed by the
-   [review questions](#decisions-requested-from-reviewers).
-5. Use the [file map](#file-map) to connect each implementation or test to a need.
+Read the canonical implementation and its paired tests before the deployment
+mirrors. The [file map](#file-map) is the complete inventory, not a requirement to
+review all 81 files in alphabetical order.
 
-For reviewers who already reviewed the host-runtime foundation, the four new
-logical increments are:
+| Pass | Read first | Question to settle |
+| --- | --- | --- |
+| 1. Service continuity | [Startup contract](#host-runtime-preservation-and-startup), [entrypoint.sh](../pkg/azurelustreplugin/entrypoint.sh), [node_startup.go](../pkg/azurelustre/node_startup.go), [nodeserver.go](../pkg/azurelustre/nodeserver.go) | Can existing I/O and cleanup continue while unsafe new mounts remain blocked? |
+| 2. Facts and authority | [Ownership model](#facts-and-authority), [node_fact_reporter.go](../pkg/azurelustre/node_fact_reporter.go), [node_status_service.go](../pkg/azurelustre/node_status_service.go), [node_status_controller.go](../pkg/azurelustre/node_status_controller.go) | Are observed runtime, identity, freshness and controller authority kept distinct? |
+| 3. Activation coordination | [State flow](#coordinated-activation), [node_activation_budget.go](../pkg/azurelustre/node_activation_budget.go), [node_activation_controller.go](../pkg/azurelustre/node_activation_controller.go), [node_activation.go](../pkg/azurelustre/node_activation.go) | Can a race, failover or uncertain write lose a reservation, cordon ownership or new-mount exclusion? |
+| 4. Loader and recovery | [client_activation_loader.go](../pkg/azurelustre/client_activation_loader.go), its [tests](../pkg/azurelustre/client_activation_loader_test.go), and [startupState.sh](../pkg/azurelustreplugin/startupState.sh) | Does offline switching or interrupted bootstrap resume only owned, currently authorized work? |
+| 5. Teardown | [Teardown contract](#guarded-teardown), [predelete.go](../pkg/azurelustre/predelete.go), its [tests](../pkg/azurelustre/predelete_test.go), and [uninstall-driver.sh](../deploy/uninstall-driver.sh) | What prevents uninstall from deleting the ledger while activation obligations survive? |
+| 6. Delivery and evidence | [Helm delivery](#helm-delivery), then [direct-manifest parity](#direct-manifest-and-script-parity), [evidence](#evidence-and-remaining-gates) and [approval questions](#decisions-requested-from-reviewers) | Do both installation paths preserve the same contract, and which claims are actually qualified? |
+
+### Incremental reading after the host-runtime foundation
+
+These are logical implementation increments, not independently landable PRs.
+The first four led to the native-tested candidate; the fifth adds the later
+teardown interlock and has separate local/CI evidence.
 
 | Commit | Need | Primary reading |
 | --- | --- | --- |
-| `fa2929aa` | Do not begin a disruptive switch while package retrieval can still fail | Offline preparation in [entrypoint.sh](../pkg/azurelustreplugin/entrypoint.sh) and the [native package verifier](../test/deploy/verify-native-client-packages.sh) |
-| `c6f70319` | Multiple flavors or controller failover must not oversubscribe activation | [Reservation and fencing](../pkg/azurelustre/node_activation_budget.go) and [race tests](../pkg/azurelustre/node_activation_budget_test.go) |
-| `e58aca7a` | Join preparation, natural workload completion, authorization, switching, and recovery | [Cluster controller](../pkg/azurelustre/node_activation_controller.go), [node broker](../pkg/azurelustre/node_activation.go), and [loader](../pkg/azurelustre/client_activation_loader.go) |
-| `daf6c98c` | A loader restart after inserting only part of the initial stack must recover safely | Bootstrap intent and artifact checks in [loader code and tests](../pkg/azurelustre/client_activation_loader_test.go), plus [startup-state helpers](../pkg/azurelustreplugin/startupState.sh) |
+| [`fa2929aa`](https://github.com/jeffbearer/azurelustre-csi-driver/commit/fa2929aa300641d513d04eecd5932b085f9b883c) | Do not begin a disruptive switch while package retrieval can still fail | Offline preparation in [entrypoint.sh](../pkg/azurelustreplugin/entrypoint.sh) and the [native package verifier](../test/deploy/verify-native-client-packages.sh) |
+| [`c6f70319`](https://github.com/jeffbearer/azurelustre-csi-driver/commit/c6f703196601da43f53fa9b59c5e5bc0baf7613a) | Multiple flavors or controller failover must not oversubscribe activation | [Reservation and fencing](../pkg/azurelustre/node_activation_budget.go) and [race tests](../pkg/azurelustre/node_activation_budget_test.go) |
+| [`e58aca7a`](https://github.com/jeffbearer/azurelustre-csi-driver/commit/e58aca7a423956c823bb5bce4e97da6f82f2e7c5) | Join preparation, natural workload completion, authorization, switching, and recovery | [Cluster controller](../pkg/azurelustre/node_activation_controller.go), [node broker](../pkg/azurelustre/node_activation.go), and [loader](../pkg/azurelustre/client_activation_loader.go) |
+| [`daf6c98c`](https://github.com/jeffbearer/azurelustre-csi-driver/commit/daf6c98c471a9041f3107110efa08a03ec06f013) | A loader restart after inserting only part of the initial stack must recover safely | Bootstrap intent and artifact checks in [loader code and tests](../pkg/azurelustre/client_activation_loader_test.go), plus [startup-state helpers](../pkg/azurelustreplugin/startupState.sh) |
+| [`15d37bf7`](https://github.com/jeffbearer/azurelustre-csi-driver/commit/15d37bf704d22438a70a636ca105a1ce47dce7da) | Uninstall must not discard live activation ownership | [Typed teardown guard](../pkg/azurelustre/predelete.go), shared-Lease pause, both uninstall paths, retained scoped permissions and guard-only cordon toleration |
 
-The recovery merge is `89cc685c`. Compare `89cc685c..daf6c98c` for these
-increments: 40 non-vendor files, 4,232 additions and 37 deletions. For the
-complete feature, compare the actual `development` base to the candidate.
-Comparing the old published head directly to the candidate also includes
-recovered upstream changes and is not a clean incremental review.
+The recovery merge is `89cc685c`. The historical `89cc685c..daf6c98c`
+comparison covers only the first four increments: 40 non-vendor files, 4,232
+additions and 37 deletions. It is not the current review scope. Use #398 for the
+complete implementation without vendor material, or inspect the linked teardown
+commit for that later increment. Keep recovered upstream changes and review-only
+branch topology distinct from authored runtime changes.
 
 ## Host-runtime preservation and startup
 
@@ -89,7 +117,7 @@ address these two problems independently.
 | Node-fact Lease | Driver reports runtime, Node/boot/Pod identity, image/container identity and freshness | Authority to load an arbitrary module or ignore changed policy |
 | `AzureLustreNodeStatus` | Controller-derived compatibility and operational visibility | An independent source of runtime truth |
 | Leader-election Lease | Selects the active status/activation reconciler | Ownership of an in-progress switch after a timeout |
-| Activation-budget Lease | Durable cluster-wide reservations, bound to Node UID and request identity | Permission to discard an uncertain or failed switch |
+| Activation-budget Lease | Node UID/request-bound reservations and teardown pause, sharing one resourceVersion boundary | Permission to discard an uncertain or failed switch |
 | Node activation annotation | Correlated phase, source/target, deadline and CSI cordon ownership | A replacement for fresh runtime observations |
 | Pod-private files and package cache | Intent, request/result, short-lived load permission and exact cached artifacts | A cross-Pod recovery journal or authorization from the image alone |
 
@@ -185,7 +213,62 @@ A matching `Switching` activation request takes precedence over parsing cold
 bootstrap state. Otherwise, an irrelevant damaged bootstrap record could block
 recovery of the higher-priority transaction already in progress.
 
+## Guarded teardown
+
+No remaining PVs is not sufficient proof that activation ownership has retired.
+After the PV check, the typed guard adds `azurelustre.csi.azure.com/teardown` to
+the installation's activation-budget Lease. Its resourceVersion compare-and-swap
+serializes the pause with new reservation writes. New grants stop; existing
+reservations and recovery can continue. Remaining reservations, active Node
+transactions, owned cordons, malformed state or API errors block removal.
+
+The pause survives guard/controller restarts and has no automatic expiry. Retry
+does not erase ownership. If the control namespace is already absent, the guard
+still checks Nodes without recreating that namespace or its ledger.
+
+Helm and direct uninstall run the matching driver image with an explicit
+activation-check flag, so an older PV-only binary cannot silently pass. Direct
+`--force` skips only the PV check. The guard can tolerate a manual cordon without
+changing it; a CSI-owned cordon still blocks teardown.
+
+Only the scoped activation Role/RoleBinding are ordinary Helm resources marked
+`helm.sh/resource-policy: keep`. They survive partial Helm deletion until
+Kubernetes deletes the control namespace; neither the namespace nor ledger is
+marked for retention. Later disabling guard/RBAC settings does not revoke the
+kept pair, and retention cannot restore permissions already removed elsewhere.
+
+**Prerequisites:** finish rolling out fixed status controllers and stop
+install/upgrade automation. The guard's explicit flag rejects old guard binaries,
+not old coordinators that ignore the pause. For retry and cancellation, follow
+the [safe teardown procedure](../charts/README.md#safe-teardown-procedure) and
+[cancellation instructions](../charts/README.md#cancel-an-interrupted-teardown).
+Never clear reservations, Node ownership or cordons just to make uninstall pass.
+
 ## Evidence and remaining gates
+
+### Current implementation checks
+
+At `15d37bf7`, focused activation/pre-delete, CLI and deployment-guard Go tests
+passed with the race detector. Local golangci-lint reported zero issues; the
+native driver build, guard verifier, chart/static parity, Helm lint, ShellCheck,
+Markdown/YAML and whitespace checks passed. The final guard checks include
+default/empty/null/custom tolerations and retained-permission rendering.
+Local execution logs are retained separately, not attached to this guide.
+
+The following GitHub workflow runs for that head succeeded on December 1, 2026:
+
+| Workflow run | Result |
+| --- | --- |
+| [Static Checks](https://github.com/kubernetes-sigs/azurelustre-csi-driver/actions/runs/46682954442) | Passed |
+| [Sanity Test Local](https://github.com/kubernetes-sigs/azurelustre-csi-driver/actions/runs/46682954125) | Passed |
+| [codespell](https://github.com/kubernetes-sigs/azurelustre-csi-driver/actions/runs/46682954421) | Passed |
+| [Linux Tests](https://github.com/kubernetes-sigs/azurelustre-csi-driver/actions/runs/46682954385) | Passed |
+| [CodeQL](https://github.com/kubernetes-sigs/azurelustre-csi-driver/actions/runs/46682954591) | Passed |
+| [Trivy vulnerability scanner](https://github.com/kubernetes-sigs/azurelustre-csi-driver/actions/runs/46682954551) | Passed |
+
+These results do not execute the live Helm/RBAC/namespace/scheduler teardown
+scenarios below. They also do not qualify an extension release. The native
+campaign in the next section predates the teardown repair.
 
 ### Native candidate evidence
 
@@ -209,7 +292,10 @@ identities in the receipts map to the review branch as follows:
 Use the review commits for Git comparisons. The as-built IDs remain historical
 image/evidence identifiers, not commits to fetch from this branch. This mapping
 does not claim that images were rebuilt or native tests rerun after the metadata
-repair. Later reviewer-documentation commits do not change runtime source.
+repair. The historical documentation commits `47c9a028` and `7c210a83` did not
+change runtime source. The later `15d37bf7` teardown repair does: the native
+campaign was not rerun for that change, and its local/CI checks above must not be
+presented as live uninstall/reinstall evidence.
 
 | Behavior | Observed result | Boundary on the claim |
 | --- | --- | --- |
@@ -249,15 +335,16 @@ published head with the exact tested recipes or omit this delivery dependency.
 
 | Gate | Why it remains separate |
 | --- | --- |
+| Live guarded teardown, interrupted cleanup and same-Node reinstall | The current repair has local tests and render/CI checks, not real API-server/RBAC/namespace deletion, cordoned-node scheduling, or post-reinstall new-mount qualification |
 | Actual extension manual/automatic upgrade and release rollback | Native Helm/image changes do not exercise platform registration, release trains or extension-agent behavior |
 | Older published driver/schema and partial-fleet rollback | A reverse client switch on the candidate does not qualify mixed-release compatibility |
-| Current-candidate Jammy and arm64 | Current native evidence covers Noble and Azure Linux 3 on amd64 |
+| Jammy and arm64 | The November 30 native campaign covers Noble and Azure Linux 3 on amd64 only |
 | AKS scale-out, managed node lifecycle and surge retirement | Source support and fixture reboots do not prove these platform operations |
 | Full negative/admission matrix and real Node garbage collection/legacy ownership migration | Focused unit/verifier/native cases do not replace the remaining integration matrix |
 | Product support policy | Allowed skew, package retention, urgency and adoption-lag commitments need explicit decisions |
 
 Helm installs CRDs from `crds/` but does not upgrade existing CRDs automatically.
-Review the [schema upgrade instructions](../charts/README.md) with the matching
+Review the [schema upgrade instructions](../charts/README.md#upgrade) with the matching
 release. Do not infer that downgrading the chart safely downgrades persisted
 state or an already activated kernel client.
 
@@ -268,34 +355,36 @@ state or an already activated kernel client.
 | Safety and user experience | Preserve running application I/O and cleanup; allow compatible CSI Pod replacement | Preserving every CSI Pod UID |
 | Adoption mechanism | Prefer natural completion and verified in-place switching; retain explicit maintenance recovery | Reboot on every upgrade or unlimited permission to disrupt workloads |
 | Failure ownership | Retain uncertain/failed switches until fresh evidence resolves them | A timer or leader failover can free a slot unconditionally |
+| Teardown ownership | Stop new grants and retain recovery resources until reservations and Node obligations retire | An empty PV inventory alone authorizes deleting the activation ledger |
 | Operational policy | Show actual runtime and deferral; define an explicit urgent-maintenance path and supported skew | A finite adoption deadline while every existing mount may live forever |
 | Release readiness | Complete the named packaging/platform/support gates before claiming release support | Registering or publishing an extension merely because code review is approved |
 
 Reviewers should be able to answer: Where can a new mount race a switch? Which
 identity survives each failure? Who owns the cordon and reservation? Which
-version is actually loaded? Which evidence is current, and which claim remains
-unqualified?
+version is actually loaded? What prevents teardown from losing recovery
+ownership? Which evidence is current, and which claim remains unqualified?
 
 ## File map
 
-This inventory covers all **71 non-vendor feature files** at `daf6c98c` against
-the recovered `development` base. The guide itself and subsequent prose/comment
-corrections are reviewer material, not additional runtime behavior.
+This inventory covers all **81 non-vendor paths** in #398 at the
+`15d37bf7` snapshot: implementation, tests, Helm templates, direct-install
+mirrors and documentation. These are not 81 independent runtime mechanisms.
+Review the canonical code/templates first, then their tests and generated parity.
 
-The complete pre-guide diff also contains **428 vendor files**: 427 added
-`client-go` dependency files plus the updated package list in
+The **428 vendor files** are already in the review base and therefore absent
+from #398's diff: 427 added `client-go` dependency files plus the package list in
 [`vendor/modules.txt`](../vendor/modules.txt). Dynamic clients, shared informers,
 listers, leader election and retry helpers expand the vendored package closure.
-`go.mod` and `go.sum` are unchanged relative to the target. This is generated
-dependency material, not 428 additional hand-authored feature files and not an
-unrelated dependency-version upgrade.
+They remain in the combined #382 diff. `go.mod` and `go.sum` are unchanged
+relative to `development`. This is generated dependency material, not 428
+additional hand-authored feature files or an unrelated dependency-version upgrade.
 
 ### Runtime and protocol
 
 | Files | Why they change / evidence to inspect |
 | --- | --- |
 | [azurelustre.go](../pkg/azurelustre/azurelustre.go) | Driver options, Kubernetes clients and background lifecycle wire the new services into the existing driver |
-| [main.go](../pkg/azurelustreplugin/main.go), [main_test.go](../pkg/azurelustreplugin/main_test.go) | Explicit status-controller/loader roles and startup-directory arguments; test command-line contracts |
+| [main.go](../pkg/azurelustreplugin/main.go), [main_test.go](../pkg/azurelustreplugin/main_test.go) | Explicit status-controller/loader roles, startup-directory arguments and activation-guard flag; test command-line contracts |
 | [entrypoint.sh](../pkg/azurelustreplugin/entrypoint.sh) | Preserve resident runtime; role-specific startup, package repair, cached offline preparation and explicit activation operations |
 | [startupState.sh](../pkg/azurelustreplugin/startupState.sh) | Atomic loader startup records and identity/freshness checks for driver readiness and loader liveness |
 | [readinessProbe.sh](../pkg/azurelustreplugin/readinessProbe.sh) | Readiness reflects the role's startup/runtime state rather than treating CSI liveness as client readiness |
@@ -308,7 +397,7 @@ unrelated dependency-version upgrade.
 | [node_mount_admission.go](../pkg/azurelustre/node_mount_admission.go), [node_mount_admission_test.go](../pkg/azurelustre/node_mount_admission_test.go) | Optional new-mount admission rejects stale/mismatched policy and facts without disabling existing-mount cleanup |
 | [nodeserver.go](../pkg/azurelustre/nodeserver.go), [nodeserver_test.go](../pkg/azurelustre/nodeserver_test.go) | Integrate startup, admission and activation exclusion at new `NodePublishVolume`; preserve already-mounted idempotency |
 | [client_activation.go](../pkg/azurelustre/client_activation.go) | Shared validated policy, phases, request identities and private-file protocol keep coordinator and loader consistent |
-| [node_activation_budget.go](../pkg/azurelustre/node_activation_budget.go), [node_activation_budget_test.go](../pkg/azurelustre/node_activation_budget_test.go) | Cluster-wide reservations and fenced cordon/release prevent oversubscription and unsafe uncertain-write recovery |
+| [node_activation_budget.go](../pkg/azurelustre/node_activation_budget.go), [node_activation_budget_test.go](../pkg/azurelustre/node_activation_budget_test.go) | Cluster-wide reservations and fenced cordon/release prevent oversubscription; the shared-Lease pause serializes teardown against new grants |
 | [predelete.go](../pkg/azurelustre/predelete.go), [predelete_test.go](../pkg/azurelustre/predelete_test.go) | Serialize teardown against new grants using the existing ledger; refuse removal until Node ownership retires, and retain recovery state across failed attempts |
 | [node_activation_controller.go](../pkg/azurelustre/node_activation_controller.go) | Select eligible nodes, manage waiting/deferral/completion, preserve external cordons and retain uncertain switches |
 | [node_activation.go](../pkg/azurelustre/node_activation.go), [node_activation_test.go](../pkg/azurelustre/node_activation_test.go) | Local mount exclusion, complete visible-mount inventory, intent ordering and fresh load-permission broker; controller/node transition cases |
@@ -327,6 +416,7 @@ unrelated dependency-version upgrade.
 | [status-controller-deployment.yaml](../charts/latest/azurelustre-csi-driver/templates/status-controller-deployment.yaml), [status-controller-pdb.yaml](../charts/latest/azurelustre-csi-driver/templates/status-controller-pdb.yaml) | Run two controller replicas with health and disruption settings distinct from node serving |
 | [status-controller-namespace.yaml](../charts/latest/azurelustre-csi-driver/templates/status-controller-namespace.yaml), [status-controller-rbac.yaml](../charts/latest/azurelustre-csi-driver/templates/status-controller-rbac.yaml) | Separate election/budget authority from node-fact writers and grant reconciliation permissions |
 | [predelete-guard-job.yaml](../charts/latest/azurelustre-csi-driver/templates/predelete-guard-job.yaml), [predelete-guard-rbac.yaml](../charts/latest/azurelustre-csi-driver/templates/predelete-guard-rbac.yaml), [predelete-guard-activation-rbac.yaml](../charts/latest/azurelustre-csi-driver/templates/predelete-guard-activation-rbac.yaml) | Run the typed guard on manually cordoned nodes without changing their cordons; retain scoped ledger permissions until control-namespace cleanup so interrupted Helm deletion can be retried |
+| [NOTES.txt](../charts/latest/azurelustre-csi-driver/templates/NOTES.txt) | Explain guard diagnostics, durable activation pause and retained-permission lifetime in rendered install guidance |
 | [azurelustrenodestatuses.yaml](../charts/latest/azurelustre-csi-driver/crds/azurelustrenodestatuses.yaml) | Persist compatibility/activation visibility with a structural schema; review CRD lifecycle separately from Helm values |
 
 ### Direct-manifest and script parity
@@ -351,6 +441,7 @@ unrelated dependency-version upgrade.
 | [update-test.sh](../test/long-haul/update-test.sh), [utils.sh](../test/long-haul/utils.sh) | Track actual rollout/runtime and workload continuity instead of assuming image updates prove module adoption |
 | [verify-long-haul-upgrade.sh](../hack/verify-long-haul-upgrade.sh), [verify-all.sh](../hack/verify-all.sh) | Validate the upgrade harness and register the entrypoint/upgrade gates in standard verification |
 | [verify-predelete-guard.sh](../hack/verify-predelete-guard.sh) | Verify Helm permissions/wiring and that failed direct guards prevent destructive teardown, including with the PV-only force option |
+| [csi-upgrade-review.md](csi-upgrade-review.md) | Provide current review navigation, ownership boundaries, evidence limits and the complete non-vendor file inventory |
 | [charts/README.md](../charts/README.md) | Explain delivery versus activation, settings, admission rollout, ownership and CRD lifecycle |
 | [csi-debug.md](csi-debug.md) | Give workload-pause, observation and fail-closed recovery guidance without recommending blind Pod restarts |
 | [csi-dev.md](csi-dev.md) | Document development/qualification expectations and relevant verifiers |
