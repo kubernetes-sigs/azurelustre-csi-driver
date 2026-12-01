@@ -193,8 +193,10 @@ the installed release's namespace and driver name:
 For an in-place upgrade that preserves PVCs/PVs, use [Upgrade](#upgrade) instead.
 
 1. **Stop provisioning and workloads.** Pause automation that recreates PVCs or
-   pods. Wait for unmounts and in-flight provisioning to finish. Keep the driver
-   running until volume cleanup completes.
+   pods, or installs/upgrades the driver. Wait for unmounts and in-flight
+   provisioning to finish. Keep the driver running until volume cleanup completes.
+   Finish the matching status-controller rollout before uninstalling: older
+   controllers that predate the teardown interlock do not honor its pause marker.
 
 2. **Check PVs and decide what data to keep.** This query lists matching PVs,
    their claims, reclaim policies, and phases:
@@ -235,6 +237,20 @@ For an in-place upgrade that preserves PVCs/PVs, use [Upgrade](#upgrade) instead
    variables above. For an [Azure-managed extension](#azure-managed-extensions),
    use the extension deletion path instead.
 
+   After the PV check passes, the guard pauses new activation grants through the
+   existing budget Lease. It blocks uninstall while reservations, active Node
+   transactions, or owned cordons remain, even without PVs. Existing activation
+   recovery and cleanup continue with the driver installed; resolve the reported
+   transactions and retry. A missing/malformed ledger or Node state is not
+   permission to discard ownership.
+
+   The manifest script runs the same guard in a short-lived Job using the
+   matching driver image. `--force` skips only PV checks, not activation safety.
+   A guard refusal retains the driver, control namespace, ledger, and diagnostic
+   Job. The API-only guard tolerates manual cordons without changing them; other
+   scheduling and admission constraints still apply. A successfully installed
+   guard's pause survives controller/Job restarts and does not expire.
+
 5. **Verify removal.** For direct Helm:
 
        helm list -n "${NAMESPACE}" --all --filter "^${RELEASE}$"
@@ -266,10 +282,11 @@ Job events too. Successful hook Jobs are deleted immediately.
 | Observation | Action |
 | --- | --- |
 | `found ... PersistentVolume(s) still using CSI driver ...` | Follow the teardown steps for the named PVs. Unmounting alone is insufficient. |
-| `Forbidden` or PV-list errors | Restore API access. The hook ServiceAccount needs cluster-wide `list` on `persistentvolumes`; supply it yourself when `rbac.create=false`. Azure `Contributor` is not Kubernetes RBAC. |
+| `Forbidden` or list errors | Restore the guard permissions from the RBAC templates: list PVs/Nodes, get the release's control Namespace, and create/get/update its activation budget Lease. Supply them when `rbac.create=false`. Azure `Contributor` is not Kubernetes RBAC. |
+| `activation teardown blocked` | Keep agents, policy, control namespace, and ledger intact. Complete/recover the named activations, then retry. Never clear uncertain transactions or force-uncordon to make uninstall pass. |
 | `ImagePullBackOff` | Check registry access and credentials for the selected `-noble` image. The hook inherits `image.pullPolicy` (default `Always`). |
 | Pending or missing pods | Check pod/Job events for scheduling, admission, ServiceAccount, quota, or priority-class failures. |
-| Unknown `--pre-delete-check` flag | Use a matching chart and driver image. |
+| Unknown guard flag, including `--pre-delete-activation-check` | Use a matching chart and driver image. The explicit activation flag prevents an older PV-only binary from silently passing. |
 | API timeout or Job deadline exceeded | Check connectivity and scheduling. `checkTimeout` (default `30s`) and `activeDeadlineSeconds` (default `300`) are separate from Helm's timeout. |
 
 Fix the cause, confirm the PV inventory is empty, then retry **ordinary**
@@ -281,6 +298,44 @@ upgrade to change it. Involve the installation owner before using an
 
 A `--wait` timeout can occur after deletion starts. Use step 5 to check what remains.
 
+The activation guard's Role and RoleBinding are ordinary Helm resources marked
+`helm.sh/resource-policy: keep`, not pre-delete hooks. Helm leaves them available
+through interrupted deletion until Kubernetes removes their exclusive control
+namespace. The namespace and ledger are not marked for retention. If that
+namespace is already absent, a retry can run the guard's Node checks without
+recreating namespace-local permissions or a ledger.
+
+Disabling `preDeleteGuard.enabled` or `rbac.create` on a later upgrade does **not**
+revoke this previously installed pair. Before explicitly removing retained
+permissions, stop all uninstall attempts, verify the namespace and resource
+ownership, and ensure the guard is no longer needed or has replacement scoped
+permissions. Retention does not restore already-missing permissions: if another
+action removed them while the owned namespace still exists, restore only the
+matching Role/RoleBinding before retrying. Do not recreate an absent control
+namespace or change activation ownership to unblock cleanup.
+
+### Cancel an interrupted teardown
+
+The activation pause is deliberately durable. If keeping the installation,
+**stop every uninstall attempt and deployment automation first**. Verify that no
+driver resource or control namespace is terminating. Restore any removed
+components using the matching installation before resuming; clearing the pause
+does not repair a partial uninstall.
+
+Read `STATUS_CONTROLLER_ELECTION_NAMESPACE` from the status-controller Deployment
+to identify this installation's control namespace. Confirm its ownership and
+inspect the budget Lease and outstanding Node transactions. Then explicitly
+remove **only** the teardown marker:
+
+    CONTROL_NAMESPACE=<verified-control-namespace>
+    kubectl annotate lease azurelustre-node-activation-budget \
+      -n "${CONTROL_NAMESPACE}" azurelustre.csi.azure.com/teardown-
+
+Do not delete the Lease, edit its reservations, clear Node activation annotations,
+or change cordons. Cancelling teardown permits new grants; it does not cancel
+existing activation transactions. If recovery is still uncertain, leave the
+pause in place and follow the [recovery guidance](../docs/csi-debug.md).
+
 ### Emergency bypasses
 
 Bypassing can strand mounts, PVs, and billable filesystems. Obtain the installation
@@ -291,7 +346,7 @@ owner's approval and complete all teardown checks manually first.
   Alternatively, apply `preDeleteGuard.enabled=false` to the installed release
   before uninstalling, following the [upgrade precautions](#upgrade).
 - **Manifest installation:** `./deploy/uninstall-driver.sh --force` bypasses
-  the script's PV query.
+  PV checks only. The activation guard still runs.
 
 ### Azure-managed extensions
 

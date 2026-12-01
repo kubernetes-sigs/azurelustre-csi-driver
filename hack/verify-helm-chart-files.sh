@@ -57,11 +57,14 @@ declare -A CHARTS_FOR_DEPLOY_FILE=(
 ["deploy/azurelustrenodestatus-crd.yaml"]="crds/azurelustrenodestatuses.yaml"
 ["deploy/csi-azurelustre-controller.yaml"]="templates/controller-deployment.yaml"
 ["deploy/csi-azurelustre-status-controller.yaml"]="templates/status-controller-deployment.yaml"
+["deploy/csi-azurelustre-predelete-guard.yaml"]="templates/predelete-guard-job.yaml"
 ["deploy/namespace-csi-azurelustre-status-controller.yaml"]="templates/status-controller-namespace.yaml"
 ["deploy/csi-azurelustre-driver.yaml"]="templates/csidriver.yaml"
 ["deploy/rbac-csi-azurelustre-controller.yaml"]="templates/controller-serviceaccount.yaml templates/controller-clusterrole.yaml templates/controller-clusterrolebinding.yaml"
 ["deploy/rbac-csi-azurelustre-node.yaml"]="templates/node-serviceaccount.yaml templates/node-clusterrole.yaml templates/node-clusterrolebinding.yaml templates/node-status-role.yaml templates/node-status-rolebinding.yaml"
 ["deploy/rbac-csi-azurelustre-status-controller.yaml"]="templates/status-controller-rbac.yaml"
+["deploy/rbac-csi-azurelustre-predelete-guard.yaml"]="templates/predelete-guard-rbac.yaml"
+["deploy/rbac-csi-azurelustre-predelete-activation.yaml"]="templates/predelete-guard-activation-rbac.yaml"
 ["deploy/pdb-csi-azurelustre-controller.yaml"]="templates/controller-pdb.yaml"
 ["deploy/pdb-csi-azurelustre-status-controller.yaml"]="templates/status-controller-pdb.yaml"
 )
@@ -71,16 +74,6 @@ ALL_FLAVORS=$(make -s print-all-flavors)
 for flavor in ${ALL_FLAVORS}; do
   CHARTS_FOR_DEPLOY_FILE["deploy/csi-azurelustre-node-${flavor}.yaml"]="templates/node-daemonset-${flavor}.yaml"
 done
-
-# Templates that intentionally have NO deploy/ equivalent. These are Helm
-# lifecycle hooks (helm.sh/hook) that only run inside `helm install/uninstall`;
-# there is no meaningful `kubectl apply` static manifest for them, so they are
-# exempt from the deploy<->charts mirror enforced by check_unlisted_files.
-# Keyed by template basename.
-declare -A CHART_ONLY_TEMPLATES=(
-  ["predelete-guard-job.yaml"]=1
-  ["predelete-guard-rbac.yaml"]=1
-)
 
 yq_format() {
   # Format yaml for diffing
@@ -129,10 +122,6 @@ check_unlisted_files() {
     fi
   done
   for file in ${all_charts_files}; do
-    # Helm-only lifecycle hooks have no deploy/ counterpart by design; skip them.
-    if [[ -n "${CHART_ONLY_TEMPLATES[$(basename "${file}")]:-}" ]]; then
-      continue
-    fi
     # Check for all actual chart files in deploy references
     local relative_file=${file#charts/"${version}"/azurelustre-csi-driver/}
     if ! grep -q -R -F "${relative_file}" - <<<"${referenced_charts_files}"; then

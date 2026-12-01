@@ -116,7 +116,7 @@ func TestNamespaceGuards(t *testing.T) {
 						}
 						require.Equal(t, applies, strings.Count(string(mutations), "apply -f -\n"))
 					} else {
-						require.Equal(t, 13, strings.Count(string(mutations), "delete -f - --ignore-not-found"))
+						require.Equal(t, 14, strings.Count(string(mutations), "delete -f - --ignore-not-found"))
 					}
 				})
 			}
@@ -250,15 +250,27 @@ if [[ "$1 $2" == "create --dry-run=client" ]]; then
   exit 0
 fi
 
+if [[ "$1 $2" == "patch --local" ]]; then
+  cat
+  exit 0
+fi
+
 printf '%s\n' "$*" >> "${TEST_MUTATIONS}"
 case "$1" in
-  create) printf 'kind: Namespace\nmetadata:\n  name: azurelustre-system\n' ;;
+  create)
+    if [[ "$2" == -f && "$3" == - ]]; then
+      cat >> "${TEST_MUTATIONS}"
+      echo test-predelete-guard
+    else
+      printf 'kind: Namespace\nmetadata:\n  name: azurelustre-system\n'
+    fi
+    ;;
   apply|delete)
     if [[ "$2" == -f && "$3" == - ]]; then
       cat >> "${TEST_MUTATIONS}"
     fi
     ;;
-  rollout) ;;
+  rollout|wait) ;;
   *) echo "unexpected mutation: $*" >&2; exit 1 ;;
 esac
 `

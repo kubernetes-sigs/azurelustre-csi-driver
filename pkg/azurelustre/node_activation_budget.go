@@ -36,6 +36,7 @@ const (
 	nodeActivationAnnotation  = nodeFactAnnotationPrefix + "activation"
 	nodeActivationFence       = nodeFactAnnotationPrefix + "activation-fence"
 	activationReservationsKey = nodeFactAnnotationPrefix + "reservations"
+	activationTeardownKey     = nodeFactAnnotationPrefix + "teardown"
 )
 
 var errActivationReservationActive = errors.New("node activation still owns its reservation")
@@ -74,6 +75,9 @@ func (d *Driver) reserveNodeActivation(
 			if existing.ID == requestID {
 				reserved = &existing
 			}
+			return nil
+		}
+		if _, paused := lease.Annotations[activationTeardownKey]; paused {
 			return nil
 		}
 		if len(reservations) >= limit {

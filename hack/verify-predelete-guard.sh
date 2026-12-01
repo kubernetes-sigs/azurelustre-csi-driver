@@ -50,9 +50,21 @@ if [[ "${1:-} ${2:-}" == "get persistentvolumes" ]]; then
     exit "${KUBECTL_GET_EXIT}"
   fi
   printf '%s' "${KUBECTL_PV_OUTPUT:-}"
-elif [[ "${1:-} ${2:-} ${3:-}" == "delete -f -" ]]; then
+elif [[ "${1:-} ${2:-} ${3:-}" == "delete -f -" || "${1:-} ${2:-} ${3:-}" == "apply -f -" ]]; then
   # Match kubectl's stdin consumption instead of giving the producer SIGPIPE.
   cat >/dev/null
+elif [[ "${1:-} ${2:-}" == "patch --local" ]]; then
+  cat
+elif [[ "${1:-} ${2:-} ${3:-}" == "create -f -" ]]; then
+  cat >/dev/null
+  echo test-predelete-guard
+elif [[ "${1:-}" == "wait" ]]; then
+  if [[ "$*" == *"--for=condition=complete"* && "${GUARD_SUCCEEDED:-1}" != "1" ]]; then
+    exit 1
+  fi
+  exit "${GUARD_WAIT_EXIT:-0}"
+elif [[ "${1:-}" == "logs" ]]; then
+  echo "simulated activation guard diagnostics"
 fi
 EOF
 chmod +x "${STUB_DIR}/kubectl"
@@ -82,6 +94,18 @@ run_uninstall_case() {
     echo "FAIL: ${name}: --force invoked the PersistentVolume check"
     FAILURES=$((FAILURES + 1))
     return
+  fi
+  if [[ "${deleted}" == "1" ]]; then
+    local guard_line delete_line expected_mode=--pre-delete-check
+    [[ "${force}" != "1" ]] || expected_mode=--pre-delete-check=false
+    guard_line=$(grep -n '^wait .*--for=condition=complete ' "${KUBECTL_LOG}" | cut -d: -f1)
+    delete_line=$(grep -n '^delete ' "${KUBECTL_LOG}" | head -n 1 | cut -d: -f1)
+    if [[ -z "${guard_line}" || "${guard_line}" -ge "${delete_line}" ]] || \
+      ! grep '^patch --local ' "${KUBECTL_LOG}" | grep -qF "\"value\":\"${expected_mode}\""; then
+      echo "FAIL: ${name}: destructive teardown did not follow the expected activation guard"
+      FAILURES=$((FAILURES + 1))
+      return
+    fi
   fi
 
   if [[ "${blocked}" == "${expect_block}" && "${deleted}" == "${expect_delete}" ]] && \
@@ -169,16 +193,24 @@ job_pull_policy=$(yq eval 'select(.kind == "Job") | .spec.template.spec.containe
 job_hook=$(yq eval 'select(.kind == "Job") | .metadata.annotations."helm.sh/hook"' - <<<"${rendered}")
 job_delete_policy=$(yq eval 'select(.kind == "Job") | .metadata.annotations."helm.sh/hook-delete-policy"' - <<<"${rendered}")
 rbac_verbs=$(yq eval -o=json -I=0 'select(.kind == "ClusterRole" and (.metadata.name | test("predelete-guard$"))) | .rules[0].verbs' - <<<"${rendered}")
+guard_resources=$(yq 'select(.kind == "ClusterRole" and (.metadata.name | test("predelete-guard$"))) | .rules[0].resources | join(",")' - <<<"${rendered}")
+control_namespace=$(yq 'select(.kind == "Namespace") | .metadata.name' - <<<"${rendered}")
+guard_namespace=$(yq 'select(.kind == "Job") | .spec.template.spec.containers[0].env[] | select(.name == "STATUS_CONTROLLER_ELECTION_NAMESPACE") | .value' - <<<"${rendered}")
+guard_lease_names=$(yq 'select(.kind == "Role" and .metadata.labels."app.kubernetes.io/component" == "predelete-guard") | .rules[1].resourceNames | join(",")' - <<<"${rendered}")
+guard_lease_verbs=$(yq 'select(.kind == "Role" and .metadata.labels."app.kubernetes.io/component" == "predelete-guard") | .rules[1].verbs | join(",")' - <<<"${rendered}")
 driver_repository=$(yq eval '.image.repository' "${CHART_DIR}/values.yaml")
 driver_tag=$(yq eval '.image.tag' "${CHART_DIR}/values.yaml")
 
 if [[ ${#job_name} -le 63 && "${job_name}" == *-predelete-guard && \
   "${job_command}" == "/app/azurelustreplugin" && \
-  "${job_args}" == *'--pre-delete-check'* && "${job_args}" == *'--pre-delete-check-timeout=30s'* && \
+  "${job_args}" == *'--pre-delete-check'* && "${job_args}" == *'--pre-delete-activation-check'* && \
+  "${job_args}" == *'--pre-delete-check-timeout=30s'* && \
   "${job_image}" == "${driver_repository}:${driver_tag}-noble" && \
   "${job_pull_policy}" == "Always" && "${job_hook}" == "pre-delete" && \
   "${job_delete_policy}" == "before-hook-creation,hook-succeeded" && \
-  "${job_ttl}" == "300" && "${rbac_verbs}" == '["list"]' ]]; then
+  "${job_ttl}" == "300" && "${rbac_verbs}" == '["list"]' && \
+  "${guard_resources}" == "persistentvolumes,nodes" && "${guard_namespace}" == "${control_namespace}" && \
+  "${guard_lease_names}" == azurelustre-node-activation-budget && "${guard_lease_verbs}" == get,update ]]; then
   echo "PASS: rendered Helm guard contract"
 else
   echo "FAIL: rendered Helm guard contract"
@@ -187,6 +219,53 @@ else
     "${job_hook}" "${job_delete_policy}" "${job_ttl}" "${rbac_verbs}"
   FAILURES=$((FAILURES + 1))
 fi
+
+echo "== Testing activation guard permission lifetime =="
+installed=$(helm template chart-test "${CHART_DIR}" --namespace kube-system --no-hooks)
+control_namespace=$(yq 'select(.kind == "Namespace") | .metadata.name' - <<<"${installed}")
+activation_rbac=$(CONTROL_NAMESPACE="${control_namespace}" yq -N 'select((.kind == "Role" or .kind == "RoleBinding") and
+  .metadata.labels."app.kubernetes.io/component" == "predelete-guard" and
+  .metadata.namespace == strenv(CONTROL_NAMESPACE) and .metadata.annotations."helm.sh/resource-policy" == "keep") | .kind' - <<<"${installed}")
+namespace_policy=$(yq 'select(.kind == "Namespace") | .metadata.annotations."helm.sh/resource-policy" // ""' - <<<"${installed}")
+if [[ "${activation_rbac}" == $'Role\nRoleBinding' && -z "${namespace_policy}" ]]; then
+  echo "PASS: activation permissions are ordinary retained resources, but their namespace is not retained"
+else
+  echo "FAIL: activation permissions must survive partial Helm deletion without requiring a namespace hook"
+  FAILURES=$((FAILURES + 1))
+fi
+
+for setting in preDeleteGuard.enabled rbac.create; do
+  rendered=$(helm template chart-test "${CHART_DIR}" --set "${setting}=false")
+  activation_rbac=$(yq 'select((.kind == "Role" or .kind == "RoleBinding") and .metadata.labels."app.kubernetes.io/component" == "predelete-guard") | .kind' - <<<"${rendered}")
+  if [[ -z "${activation_rbac}" ]]; then
+    echo "PASS: ${setting}=false does not provision activation guard permissions"
+  else
+    echo "FAIL: ${setting}=false rendered activation guard permissions"
+    FAILURES=$((FAILURES + 1))
+  fi
+done
+
+echo "== Testing guard-only maintenance-cordon scheduling =="
+default_tolerations=$(yq -o=json -I=0 '.controller.tolerations | sort_keys(..)' "${CHART_DIR}/values.yaml")
+for tolerations in "${default_tolerations}" '[]' 'null' '[{"effect":"NoSchedule","key":"example.invalid/maintenance","operator":"Exists"}]'; do
+  rendered=$(helm template chart-test "${CHART_DIR}" \
+    -s templates/predelete-guard-job.yaml -s templates/controller-deployment.yaml \
+    --set-json "controller.tolerations=${tolerations}")
+  configured_tolerations=$(yq -o=json -I=0 '. // []' - <<<"${tolerations}")
+  guard_cordon=$(yq -o=json -I=0 'select(.kind == "Job") | .spec.template.spec.tolerations[] |
+    select(.key == "node.kubernetes.io/unschedulable") | sort_keys(..)' - <<<"${rendered}")
+  guard_custom=$(yq -o=json -I=0 'select(.kind == "Job") | .spec.template.spec.tolerations |
+    map(select(.key != "node.kubernetes.io/unschedulable")) | sort_keys(..)' - <<<"${rendered}")
+  controller_tolerations=$(yq -o=json -I=0 'select(.kind == "Deployment") |
+    (.spec.template.spec.tolerations // []) | sort_keys(..)' - <<<"${rendered}")
+  if [[ "${guard_cordon}" == '{"effect":"NoSchedule","key":"node.kubernetes.io/unschedulable","operator":"Exists"}' && \
+    "${guard_custom}" == "${configured_tolerations}" && "${controller_tolerations}" == "${configured_tolerations}" ]]; then
+    echo "PASS: guard tolerates manual cordons and preserves controller tolerations ${tolerations}"
+  else
+    echo "FAIL: guard-only cordon exception or custom/controller tolerations changed"
+    FAILURES=$((FAILURES + 1))
+  fi
+done
 
 rendered=$(helm template chart-test "${CHART_DIR}" -s templates/predelete-guard-job.yaml \
   --set-string image.repository=example.invalid/driver,image.tag=guard-candidate \
@@ -197,7 +276,7 @@ job_pull_policy=$(yq eval '.spec.template.spec.containers[0].imagePullPolicy' - 
 job_args=$(yq eval -o=json -I=0 '.spec.template.spec.containers[0].args' - <<<"${rendered}")
 if [[ "${job_image}" == "example.invalid/driver:guard-candidate-noble" && \
   "${job_pull_policy}" == "Never" && \
-  "${job_args}" == '["--pre-delete-check","--pre-delete-check-timeout=45s","--drivername=test.csi.example.com"]' ]]; then
+  "${job_args}" == '["--pre-delete-check","--pre-delete-activation-check","--pre-delete-check-timeout=45s","--drivername=test.csi.example.com"]' ]]; then
   echo "PASS: guard follows the selected driver image, pull policy, name, and timeout"
 else
   echo "FAIL: guard image/argument overrides"
@@ -220,6 +299,9 @@ run_uninstall_case "allow: no matching PVs" "" 0 0 0 1 "Uninstalled Azure Lustre
 run_uninstall_case "block: matching PVs" $'pv-a\npv-b\n' 0 0 1 0 "pv-a"
 run_uninstall_case "block: API failure" "" 1 0 1 0 "could not list PersistentVolumes"
 run_uninstall_case "allow: explicit force" "" 1 1 0 1 "--force skips the PersistentVolume safety check"
+GUARD_SUCCEEDED=0 run_uninstall_case "block: activation remains without PVs" "" 0 0 1 0 "retaining the driver and activation ledger"
+GUARD_SUCCEEDED=0 run_uninstall_case "block: force cannot skip activation" "" 1 1 1 0 "retaining the driver and activation ledger"
+GUARD_WAIT_EXIT=1 run_uninstall_case "block: guard API failure or timeout" "" 0 0 1 0 "retaining the driver and activation ledger"
 
 # A 2 MiB YAML comment exceeds a pipe buffer, making an unread stdin fail
 # reliably without changing the production uninstall script or manifests.

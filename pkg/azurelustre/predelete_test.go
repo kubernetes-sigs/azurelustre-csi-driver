@@ -18,17 +18,22 @@ package azurelustre
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	kubefake "k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
 )
 
 const (
@@ -72,6 +77,199 @@ func flexPersistentVolume(name, driver string) corev1.PersistentVolume {
 		Spec: corev1.PersistentVolumeSpec{PersistentVolumeSource: corev1.PersistentVolumeSource{
 			FlexVolume: &corev1.FlexPersistentVolumeSource{Driver: driver},
 		}},
+	}
+}
+
+func TestNodeActivationsBeforeUninstallRetainsRecovery(t *testing.T) {
+	driver, node, _, _, state := activationTestDriver(t)
+	_, err := driver.kubeClient.CoreV1().Namespaces().Create(t.Context(),
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "control"}}, metav1.CreateOptions{})
+	require.NoError(t, err)
+	state.Phase, state.OwnsCordon = activationFailed, true
+	node, err = driver.patchNodeActivation(t.Context(), node, state, nil)
+	require.NoError(t, err)
+	lease, err := driver.getNodeActivationBudget(t.Context())
+	require.NoError(t, err)
+	reservations := map[string]nodeActivationReservation{string(node.UID): {
+		ID: state.ID, NodeName: node.Name, NodeUID: string(node.UID),
+		NodeResourceVersion: node.ResourceVersion, OwnsCordon: true,
+	}}
+	require.NoError(t, driver.writeNodeActivationBudget(t.Context(), lease, reservations))
+
+	require.ErrorContains(t, driver.checkNodeActivationsBeforeUninstall(t.Context()), "reservations remain")
+	preserved, err := driver.kubeClient.CoreV1().Nodes().Get(t.Context(), node.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, node, preserved)
+	lease, err = driver.getNodeActivationBudget(t.Context())
+	require.NoError(t, err)
+	assert.Contains(t, lease.Annotations, activationTeardownKey)
+	actual, err := readNodeActivationReservations(lease)
+	require.NoError(t, err)
+	assert.Equal(t, reservations, actual)
+
+	// Existing recovery can retire ownership while new grants remain paused.
+	_, err = driver.finishNodeActivation(t.Context(), node, state, activationRecovered, "healthy runtime", time.Now())
+	require.NoError(t, err)
+	require.NoError(t, driver.releaseNodeActivation(t.Context(), string(node.UID), state.ID))
+	require.NoError(t, driver.checkNodeActivationsBeforeUninstall(t.Context()))
+	driver.nodeStartup.identity = "replacement-pod"
+	driver.nodeActivation = newNodeActivation(driver.nodeStartup)
+	require.NoError(t, driver.reconcileLocalActivation(t.Context()))
+	unlock, err := driver.lockActivationMount()
+	require.NoError(t, err)
+	unlock()
+
+	restarted := &Driver{kubeClient: driver.kubeClient, statusControllerElectionNamespace: "control"}
+	reservation, err := restarted.reserveNodeActivation(t.Context(), node, "new-request", 1)
+	require.NoError(t, err)
+	assert.Nil(t, reservation, "controller restart must not reopen grants during teardown")
+
+	lease, err = restarted.getNodeActivationBudget(t.Context())
+	require.NoError(t, err)
+	delete(lease.Annotations, activationTeardownKey)
+	_, err = driver.kubeClient.CoordinationV1().Leases("control").Update(t.Context(), lease, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	reservation, err = restarted.reserveNodeActivation(t.Context(), node, "after-explicit-cancel", 1)
+	require.NoError(t, err)
+	require.NotNil(t, reservation)
+}
+
+func TestNodeActivationsBeforeUninstallRejectsOrphanState(t *testing.T) {
+	for _, phase := range []string{activationWaiting, activationSwitching, activationFailed, activationSucceeded, "malformed"} {
+		t.Run(phase, func(t *testing.T) {
+			driver, node, _, _, state := activationTestDriver(t)
+			client, ok := driver.kubeClient.(*kubefake.Clientset)
+			require.True(t, ok)
+			_, err := client.CoreV1().Namespaces().Create(t.Context(),
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "control"}}, metav1.CreateOptions{})
+			require.NoError(t, err)
+			state.Phase, state.OwnsCordon = phase, true
+			raw, err := json.Marshal(state)
+			require.NoError(t, err)
+			node.Annotations[nodeActivationAnnotation] = string(raw)
+			require.NoError(t, client.Tracker().Update(corev1.SchemeGroupVersion.WithResource("nodes"), node, ""))
+			require.Error(t, driver.checkNodeActivationsBeforeUninstall(t.Context()))
+			_, err = client.CoordinationV1().Leases("control").Get(t.Context(), nodeActivationBudgetLease, metav1.GetOptions{})
+			require.True(t, apierrors.IsNotFound(err), "must not replace a missing ledger while ownership survives")
+
+			_, err = driver.getNodeActivationBudget(t.Context())
+			require.NoError(t, err)
+			require.Error(t, driver.checkNodeActivationsBeforeUninstall(t.Context()),
+				"an empty ledger must not hide active, owned-cordon, or malformed Node state")
+		})
+	}
+}
+
+func TestNodeActivationsBeforeUninstallLegacyAndTerminal(t *testing.T) {
+	driver, node, _, _, state := activationTestDriver(t)
+	require.ErrorContains(t, driver.checkNodeActivationsBeforeUninstall(t.Context()), "still owns activation")
+	state.Phase, state.OwnsCordon = activationSucceeded, false
+	_, err := driver.patchNodeActivation(t.Context(), node, state, nil)
+	require.NoError(t, err)
+	require.NoError(t, driver.checkNodeActivationsBeforeUninstall(t.Context()))
+	current, err := driver.kubeClient.CoreV1().Nodes().Get(t.Context(), node.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.True(t, current.Spec.Unschedulable, "a pre-existing manual cordon must be untouched")
+}
+
+func TestNodeActivationsBeforeUninstallSerializesWithGrants(t *testing.T) {
+	for _, winner := range []string{"grant", "teardown"} {
+		t.Run(winner, func(t *testing.T) {
+			client, nodes := activationBudgetTestClient(t, 1)
+			require.NoError(t, client.Tracker().Add(&corev1.Namespace{
+				ObjectMeta: metav1.ObjectMeta{Name: "control"},
+			}))
+			driver := &Driver{kubeClient: client, statusControllerElectionNamespace: "control"}
+			lease, err := driver.getNodeActivationBudget(t.Context())
+			require.NoError(t, err)
+			competing := lease.DeepCopy()
+			competing.ResourceVersion = "competing-write"
+			if winner == "grant" {
+				raw, marshalErr := json.Marshal(map[string]nodeActivationReservation{string(nodes[0].UID): {
+					ID: "racing-request", NodeName: nodes[0].Name, NodeUID: string(nodes[0].UID),
+					NodeResourceVersion: nodes[0].ResourceVersion, OwnsCordon: true,
+				}})
+				require.NoError(t, marshalErr)
+				competing.Annotations[activationReservationsKey] = string(raw)
+			} else {
+				competing.Annotations[activationTeardownKey] = "requested"
+			}
+			injected := false
+			client.PrependReactor("update", "leases", func(clienttesting.Action) (bool, runtime.Object, error) {
+				if !injected {
+					injected = true
+					// Commit the competing writer between GET and UPDATE.
+					// The existing fixture then enforces the real API's CAS.
+					err := client.Tracker().Update(coordinationv1.SchemeGroupVersion.WithResource("leases"), competing, "control")
+					if err != nil {
+						return true, nil, err
+					}
+				}
+				return false, nil, nil
+			})
+			if winner == "grant" {
+				require.ErrorContains(t, driver.checkNodeActivationsBeforeUninstall(t.Context()), "reservations remain")
+			} else {
+				reservation, reserveErr := driver.reserveNodeActivation(t.Context(), nodes[0], "late-grant", 1)
+				require.NoError(t, reserveErr)
+				require.Nil(t, reservation)
+				require.NoError(t, driver.checkNodeActivationsBeforeUninstall(t.Context()))
+			}
+			assert.True(t, injected)
+			lease, err = driver.getNodeActivationBudget(t.Context())
+			require.NoError(t, err)
+			assert.Contains(t, lease.Annotations, activationTeardownKey)
+		})
+	}
+}
+
+func TestNodeActivationsBeforeUninstallFailsClosedOnLaterPage(t *testing.T) {
+	client, _ := activationBudgetTestClient(t, 0)
+	require.NoError(t, client.Tracker().Add(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "control"}}))
+	driver := &Driver{kubeClient: client, statusControllerElectionNamespace: "control"}
+	_, err := driver.getNodeActivationBudget(t.Context())
+	require.NoError(t, err)
+	client.PrependReactor("list", "nodes", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		list, ok := action.(clienttesting.ListActionImpl)
+		require.True(t, ok)
+		if list.GetListOptions().Continue == "" {
+			return true, &corev1.NodeList{ListMeta: metav1.ListMeta{Continue: "second-page"}}, nil
+		}
+		return true, nil, errors.New("second page unavailable")
+	})
+	require.ErrorContains(t, driver.checkNodeActivationsBeforeUninstall(t.Context()), "second page unavailable")
+	lease, err := driver.getNodeActivationBudget(t.Context())
+	require.NoError(t, err)
+	assert.Contains(t, lease.Annotations, activationTeardownKey)
+}
+
+func TestNodeActivationsBeforeUninstallRejectsUnreadableOwnership(t *testing.T) {
+	for _, failure := range []string{"namespace", "update", "ledger"} {
+		t.Run(failure, func(t *testing.T) {
+			client, _ := activationBudgetTestClient(t, 0)
+			require.NoError(t, client.Tracker().Add(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "control"}}))
+			driver := &Driver{kubeClient: client, statusControllerElectionNamespace: "control"}
+			lease, err := driver.getNodeActivationBudget(t.Context())
+			require.NoError(t, err)
+			switch failure {
+			case "namespace":
+				client.PrependReactor("get", "namespaces", func(clienttesting.Action) (bool, runtime.Object, error) {
+					return true, nil, errors.New("namespace unreadable")
+				})
+			case "update":
+				client.PrependReactor("update", "leases", func(clienttesting.Action) (bool, runtime.Object, error) {
+					return true, nil, errors.New("ledger update denied")
+				})
+			case "ledger":
+				lease.Annotations[activationReservationsKey] = "{broken"
+				_, err = client.CoordinationV1().Leases("control").Update(t.Context(), lease, metav1.UpdateOptions{})
+				require.NoError(t, err)
+			}
+			require.Error(t, driver.checkNodeActivationsBeforeUninstall(t.Context()))
+			current, err := driver.getNodeActivationBudget(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, lease.Annotations, current.Annotations, "must not overwrite unreadable ownership")
+		})
 	}
 }
 

@@ -1,0 +1,51 @@
+---
+# Preserve guard access through partial uninstall; the control namespace owns cleanup.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: csi-azurelustre-predelete-guard
+  namespace: azurelustre-control-f78b1d92acb5c8bd47911576df92b345
+  labels:
+    app.kubernetes.io/component: predelete-guard
+    app.kubernetes.io/name: azurelustre-csi-driver
+    app.kubernetes.io/part-of: azurelustre-csi-driver
+    app.kubernetes.io/version: latest
+  annotations:
+    helm.sh/resource-policy: keep
+rules:
+  - apiGroups:
+      - coordination.k8s.io
+    resources:
+      - leases
+    verbs:
+      - create
+  - apiGroups:
+      - coordination.k8s.io
+    resources:
+      - leases
+    resourceNames:
+      - azurelustre-node-activation-budget
+    verbs:
+      - get
+      - update
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: csi-azurelustre-predelete-guard
+  namespace: azurelustre-control-f78b1d92acb5c8bd47911576df92b345
+  labels:
+    app.kubernetes.io/component: predelete-guard
+    app.kubernetes.io/name: azurelustre-csi-driver
+    app.kubernetes.io/part-of: azurelustre-csi-driver
+    app.kubernetes.io/version: latest
+  annotations:
+    helm.sh/resource-policy: keep
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: csi-azurelustre-predelete-guard
+subjects:
+  - kind: ServiceAccount
+    name: csi-azurelustre-predelete-guard
+    namespace: kube-system

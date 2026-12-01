@@ -9,11 +9,9 @@
 # nothing left to service teardown: the AMLFS filesystem is orphaned (still
 # billing) and PV objects are left stuck in Terminating with stale node mounts.
 #
-# This pre-delete hook Job lists PersistentVolumes and fails (blocking uninstall)
-# if any still reference this driver, forcing the operator to delete the volumes
-# first. It runs the driver's typed Kubernetes client in a standalone check mode,
-# so no additional image or runtime tool is required. Disable with
-# preDeleteGuard.enabled=false.
+# This Job checks PVs, pauses new activation grants, and refuses teardown while
+# activation ownership remains. It uses the driver's typed Kubernetes client;
+# no additional image or runtime tool is required.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -42,7 +40,13 @@ spec:
       nodeSelector:
         kubernetes.io/os: linux
       tolerations:
-        {{- toYaml .Values.controller.tolerations | nindent 8 }}
+        {{- with .Values.controller.tolerations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        # Run the API-only guard without undoing maintenance cordons.
+        - key: node.kubernetes.io/unschedulable
+          operator: Exists
+          effect: NoSchedule
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
@@ -58,8 +62,12 @@ spec:
             - /app/azurelustreplugin
           args:
             - --pre-delete-check
+            - --pre-delete-activation-check
             - {{ printf "--pre-delete-check-timeout=%s" .Values.preDeleteGuard.checkTimeout | quote }}
             - {{ printf "--drivername=%s" .Values.csidriver.name | quote }}
+          env:
+            - name: STATUS_CONTROLLER_ELECTION_NAMESPACE
+              value: {{ include "azurelustre.statusControllerElectionNamespace" . | quote }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

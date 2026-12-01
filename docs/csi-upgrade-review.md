@@ -309,6 +309,7 @@ unrelated dependency-version upgrade.
 | [nodeserver.go](../pkg/azurelustre/nodeserver.go), [nodeserver_test.go](../pkg/azurelustre/nodeserver_test.go) | Integrate startup, admission and activation exclusion at new `NodePublishVolume`; preserve already-mounted idempotency |
 | [client_activation.go](../pkg/azurelustre/client_activation.go) | Shared validated policy, phases, request identities and private-file protocol keep coordinator and loader consistent |
 | [node_activation_budget.go](../pkg/azurelustre/node_activation_budget.go), [node_activation_budget_test.go](../pkg/azurelustre/node_activation_budget_test.go) | Cluster-wide reservations and fenced cordon/release prevent oversubscription and unsafe uncertain-write recovery |
+| [predelete.go](../pkg/azurelustre/predelete.go), [predelete_test.go](../pkg/azurelustre/predelete_test.go) | Serialize teardown against new grants using the existing ledger; refuse removal until Node ownership retires, and retain recovery state across failed attempts |
 | [node_activation_controller.go](../pkg/azurelustre/node_activation_controller.go) | Select eligible nodes, manage waiting/deferral/completion, preserve external cordons and retain uncertain switches |
 | [node_activation.go](../pkg/azurelustre/node_activation.go), [node_activation_test.go](../pkg/azurelustre/node_activation_test.go) | Local mount exclusion, complete visible-mount inventory, intent ordering and fresh load-permission broker; controller/node transition cases |
 | [client_activation_loader.go](../pkg/azurelustre/client_activation_loader.go), [client_activation_loader_test.go](../pkg/azurelustre/client_activation_loader_test.go) | Credential-free offline switching, supported cached recovery and owned interrupted-bootstrap resume; reject foreign or changed evidence |
@@ -325,6 +326,7 @@ unrelated dependency-version upgrade.
 | [node-status-role.yaml](../charts/latest/azurelustre-csi-driver/templates/node-status-role.yaml), [node-status-rolebinding.yaml](../charts/latest/azurelustre-csi-driver/templates/node-status-rolebinding.yaml) | Grant node-fact/status access without granting election-namespace ownership |
 | [status-controller-deployment.yaml](../charts/latest/azurelustre-csi-driver/templates/status-controller-deployment.yaml), [status-controller-pdb.yaml](../charts/latest/azurelustre-csi-driver/templates/status-controller-pdb.yaml) | Run two controller replicas with health and disruption settings distinct from node serving |
 | [status-controller-namespace.yaml](../charts/latest/azurelustre-csi-driver/templates/status-controller-namespace.yaml), [status-controller-rbac.yaml](../charts/latest/azurelustre-csi-driver/templates/status-controller-rbac.yaml) | Separate election/budget authority from node-fact writers and grant reconciliation permissions |
+| [predelete-guard-job.yaml](../charts/latest/azurelustre-csi-driver/templates/predelete-guard-job.yaml), [predelete-guard-rbac.yaml](../charts/latest/azurelustre-csi-driver/templates/predelete-guard-rbac.yaml), [predelete-guard-activation-rbac.yaml](../charts/latest/azurelustre-csi-driver/templates/predelete-guard-activation-rbac.yaml) | Run the typed guard on manually cordoned nodes without changing their cordons; retain scoped ledger permissions until control-namespace cleanup so interrupted Helm deletion can be retried |
 | [azurelustrenodestatuses.yaml](../charts/latest/azurelustre-csi-driver/crds/azurelustrenodestatuses.yaml) | Persist compatibility/activation visibility with a structural schema; review CRD lifecycle separately from Helm values |
 
 ### Direct-manifest and script parity
@@ -336,6 +338,7 @@ unrelated dependency-version upgrade.
 | [csi-azurelustre-status-controller.yaml](../deploy/csi-azurelustre-status-controller.yaml), [pdb-csi-azurelustre-status-controller.yaml](../deploy/pdb-csi-azurelustre-status-controller.yaml) | Mirror HA status-controller deployment and disruption protection |
 | [namespace-csi-azurelustre-status-controller.yaml](../deploy/namespace-csi-azurelustre-status-controller.yaml), [rbac-csi-azurelustre-status-controller.yaml](../deploy/rbac-csi-azurelustre-status-controller.yaml), [rbac-csi-azurelustre-node.yaml](../deploy/rbac-csi-azurelustre-node.yaml) | Mirror namespace and permission boundaries, including coordination and node facts |
 | [install-driver.sh](../deploy/install-driver.sh), [uninstall-driver.sh](../deploy/uninstall-driver.sh), [scripts_test.go](../test/deploy/scripts_test.go) | Install/clean up the additional resources in the supported order and test script behavior |
+| [csi-azurelustre-predelete-guard.yaml](../deploy/csi-azurelustre-predelete-guard.yaml), [rbac-csi-azurelustre-predelete-guard.yaml](../deploy/rbac-csi-azurelustre-predelete-guard.yaml), [rbac-csi-azurelustre-predelete-activation.yaml](../deploy/rbac-csi-azurelustre-predelete-activation.yaml) | Mirror the Helm guard for direct uninstall without relying on a healthy status-controller Pod or duplicating state parsing in shell |
 
 ### Regression gates and runbooks
 
@@ -347,7 +350,7 @@ unrelated dependency-version upgrade.
 | [verify-native-client-packages.sh](../test/deploy/verify-native-client-packages.sh) | Check version-named native packages and offline preparation/replacement behavior |
 | [update-test.sh](../test/long-haul/update-test.sh), [utils.sh](../test/long-haul/utils.sh) | Track actual rollout/runtime and workload continuity instead of assuming image updates prove module adoption |
 | [verify-long-haul-upgrade.sh](../hack/verify-long-haul-upgrade.sh), [verify-all.sh](../hack/verify-all.sh) | Validate the upgrade harness and register the entrypoint/upgrade gates in standard verification |
-| [verify-predelete-guard.sh](../hack/verify-predelete-guard.sh) | Explain fake-kubectl stdin consumption to avoid SIGPIPE; this diff is not a new uninstall behavior |
+| [verify-predelete-guard.sh](../hack/verify-predelete-guard.sh) | Verify Helm permissions/wiring and that failed direct guards prevent destructive teardown, including with the PV-only force option |
 | [charts/README.md](../charts/README.md) | Explain delivery versus activation, settings, admission rollout, ownership and CRD lifecycle |
 | [csi-debug.md](csi-debug.md) | Give workload-pause, observation and fail-closed recovery guidance without recommending blind Pod restarts |
 | [csi-dev.md](csi-dev.md) | Document development/qualification expectations and relevant verifiers |

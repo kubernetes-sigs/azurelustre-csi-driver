@@ -173,6 +173,9 @@ kubectl() {
     "get configmap "*) return 1 ;;
     "get daemonset "*) echo '1 1 0 0 0 0 RollingUpdate' ;;
     "get daemonsets.apps "*) return 0 ;;
+    "patch --local "*) cat ;;
+    "create -f - -o jsonpath="*) cat >/dev/null; echo test-predelete-guard ;;
+    "wait "*) return 0 ;;
     "apply -f -" | "delete -f -"*)
       local manifest
       manifest=$(cat)

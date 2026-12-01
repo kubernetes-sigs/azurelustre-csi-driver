@@ -5,8 +5,8 @@
 #
 # The ServiceAccount follows the chart convention of always being created; the
 # ClusterRole/ClusterRoleBinding are gated on rbac.create. If rbac.create=false,
-# grant the guard ServiceAccount list on persistentvolumes out of band, or
-# disable the guard (preDeleteGuard.enabled=false).
+# supply the guard's volume, Node, namespace and activation Lease permissions
+# out of band.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -35,8 +35,12 @@ metadata:
     "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 rules:
   - apiGroups: [""]
-    resources: ["persistentvolumes"]
+    resources: ["persistentvolumes", "nodes"]
     verbs: ["list"]
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    resourceNames: [{{ include "azurelustre.statusControllerElectionNamespace" . | quote }}]
+    verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

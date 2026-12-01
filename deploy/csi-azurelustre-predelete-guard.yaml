@@ -1,0 +1,90 @@
+---
+# Pre-delete guard.
+#
+# CSI teardown is a two-party handshake: the external-provisioner sidecar (in the
+# controller) observes PVC deletion and calls the driver controller's
+# DeleteVolume, which for dynamically provisioned volumes deletes the backing
+# AMLFS filesystem. `helm uninstall` removes both the controller and the node
+# plugin, so if it runs while driver-owned PersistentVolumes still exist there is
+# nothing left to service teardown: the AMLFS filesystem is orphaned (still
+# billing) and PV objects are left stuck in Terminating with stale node mounts.
+#
+# This Job checks PVs, pauses new activation grants, and refuses teardown while
+# activation ownership remains. It uses the driver's typed Kubernetes client;
+# no additional image or runtime tool is required.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: csi-azurelustre-predelete-guard
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/component: predelete-guard
+    app.kubernetes.io/name: azurelustre-csi-driver
+    app.kubernetes.io/part-of: azurelustre-csi-driver
+    app.kubernetes.io/version: latest
+  annotations:
+    helm.sh/hook: pre-delete
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 300
+  ttlSecondsAfterFinished: 300
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: predelete-guard
+        app.kubernetes.io/name: azurelustre-csi-driver
+    spec:
+      restartPolicy: Never
+      serviceAccountName: csi-azurelustre-predelete-guard
+      priorityClassName: system-cluster-critical
+      nodeSelector:
+        kubernetes.io/os: linux
+      tolerations:
+        - effect: NoSchedule
+          key: node-role.kubernetes.io/master
+          operator: Exists
+        - effect: NoSchedule
+          key: node-role.kubernetes.io/controlplane
+          operator: Exists
+        - effect: NoSchedule
+          key: node-role.kubernetes.io/control-plane
+          operator: Exists
+        # Run the API-only guard without undoing maintenance cordons.
+        - key: node.kubernetes.io/unschedulable
+          operator: Exists
+          effect: NoSchedule
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: predelete-guard
+          image: mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi:latest-noble
+          imagePullPolicy: Always
+          command:
+            - /app/azurelustreplugin
+          args:
+            - --pre-delete-check
+            - --pre-delete-activation-check
+            - --pre-delete-check-timeout=30s
+            - --drivername=azurelustre.csi.azure.com
+          env:
+            - name: STATUS_CONTROLLER_ELECTION_NAMESPACE
+              value: azurelustre-control-f78b1d92acb5c8bd47911576df92b345
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            limits:
+              cpu: 100m
+              memory: 100Mi
+            requests:
+              cpu: 10m
+              memory: 20Mi

@@ -106,6 +106,36 @@ if [[ -n "${namespace_owner}" && "${namespace_owner}" != "azurelustre-static|sta
   exit 1
 fi
 
+# Run the same typed guard as Helm without depending on healthy driver Pods.
+sed "s/namespace: kube-system/namespace: ${NAMESPACE}/g" "${repo}/rbac-csi-azurelustre-predelete-guard.yaml" \
+  | kubectl apply -f -
+if [[ -n "${namespace_owner}" ]]; then
+  sed "s/namespace: kube-system/namespace: ${NAMESPACE}/g" "${repo}/rbac-csi-azurelustre-predelete-activation.yaml" \
+    | kubectl apply -f -
+fi
+guard_mode=--pre-delete-check
+[[ "${force}" != "true" ]] || guard_mode=--pre-delete-check=false
+guard_patch=$(printf '[{"op":"move","from":"/metadata/name","path":"/metadata/generateName"},{"op":"replace","path":"/spec/template/spec/containers/0/args/0","value":"%s"}]' "${guard_mode}")
+guard_job=$(sed "s/namespace: kube-system/namespace: ${NAMESPACE}/g" "${repo}/csi-azurelustre-predelete-guard.yaml" \
+  | kubectl patch --local -f - --type=json -p "${guard_patch}" -o json \
+  | kubectl create -f - -o jsonpath='{.metadata.name}')
+if [[ -z "${guard_job}" ]]; then
+  echo "ERROR: the pre-delete guard Job was not created; blocking uninstall." >&2
+  exit 1
+fi
+if ! kubectl wait -n "${NAMESPACE}" "job/${guard_job}" \
+  --for=jsonpath='{.status.conditions[0].status}'=True --timeout=330s \
+  || ! kubectl wait -n "${NAMESPACE}" "job/${guard_job}" --for=condition=complete --timeout=30s; then
+  echo "ERROR: pre-delete guard did not succeed; retaining the driver and activation ledger." >&2
+  kubectl logs -n "${NAMESPACE}" "job/${guard_job}" -c predelete-guard >&2 || true
+  exit 1
+fi
+kubectl delete job "${guard_job}" -n "${NAMESPACE}" --ignore-not-found
+delete_manifest "${repo}/rbac-csi-azurelustre-predelete-guard.yaml"
+if [[ -n "${namespace_owner}" ]]; then
+  delete_manifest "${repo}/rbac-csi-azurelustre-predelete-activation.yaml"
+fi
+
 for i in $(kubectl get daemonsets.apps -n "${NAMESPACE}" -l app=csi-azurelustre-node -o name); do
   kubectl delete -n "${NAMESPACE}" "${i}"
 done

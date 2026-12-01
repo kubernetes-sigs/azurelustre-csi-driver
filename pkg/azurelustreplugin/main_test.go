@@ -132,23 +132,34 @@ func TestRunDispatchesPreDeleteCheck(t *testing.T) {
 		flag.CommandLine.Var(f.Value, f.Name, f.Usage)
 	})
 	originalEnabled := *preDeleteCheck
+	originalActivationOnly := *preDeleteActivationCheck
 	originalTimeout := *preDeleteCheckTimeout
 	originalDriverName := *driverName
 	originalCheck := preDeleteCheckFunc
+	originalActivationCheck := preDeleteActivationCheckFunc
 	t.Cleanup(func() {
 		flag.CommandLine = originalFlags
 		*preDeleteCheck = originalEnabled
+		*preDeleteActivationCheck = originalActivationOnly
 		*preDeleteCheckTimeout = originalTimeout
 		*driverName = originalDriverName
 		preDeleteCheckFunc = originalCheck
+		preDeleteActivationCheckFunc = originalActivationCheck
 	})
 
 	*preDeleteCheck = true
 	*preDeleteCheckTimeout = time.Second
 	*driverName = "test.csi.example.com"
+	t.Setenv("STATUS_CONTROLLER_ELECTION_NAMESPACE", "test-control")
 	called := false
 	preDeleteCheckFunc = func(context.Context, string) error {
 		called = true
+		return nil
+	}
+	activationChecks := 0
+	preDeleteActivationCheckFunc = func(_ context.Context, namespace string) error {
+		assert.Equal(t, "test-control", namespace)
+		activationChecks++
 		return nil
 	}
 
@@ -158,6 +169,26 @@ func TestRunDispatchesPreDeleteCheck(t *testing.T) {
 	// Assert
 	require.NoError(t, err)
 	assert.True(t, called, "run did not dispatch the pre-delete check")
+	assert.Equal(t, 1, activationChecks)
+
+	// The static --force path skips only PVs, never the activation interlock.
+	for _, activationOnly := range []bool{true, false} {
+		flag.CommandLine = flag.NewFlagSet(originalFlags.Name(), flag.ContinueOnError)
+		originalFlags.VisitAll(func(f *flag.Flag) {
+			flag.CommandLine.Var(f.Value, f.Name, f.Usage)
+		})
+		*preDeleteCheck, *preDeleteActivationCheck = !activationOnly, activationOnly
+		preDeleteCheckFunc = func(context.Context, string) error {
+			return errors.New("volumes remain")
+		}
+		err = run()
+		if activationOnly {
+			require.NoError(t, err)
+		} else {
+			require.ErrorContains(t, err, "volumes remain")
+		}
+		assert.Equal(t, 2, activationChecks)
+	}
 }
 
 func TestRunPreDeleteCheckRejectsInvalidTimeout(t *testing.T) {

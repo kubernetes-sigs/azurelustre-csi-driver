@@ -1,0 +1,40 @@
+{{- if and .Values.preDeleteGuard.enabled .Values.rbac.create }}
+# Preserve guard access through partial uninstall; the control namespace owns cleanup.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "azurelustre.preDeleteGuardName" . }}
+  namespace: {{ include "azurelustre.statusControllerElectionNamespace" . }}
+  labels:
+    app.kubernetes.io/component: predelete-guard
+    {{- include "azurelustre.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/resource-policy": keep
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["azurelustre-node-activation-budget"]
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "azurelustre.preDeleteGuardName" . }}
+  namespace: {{ include "azurelustre.statusControllerElectionNamespace" . }}
+  labels:
+    app.kubernetes.io/component: predelete-guard
+    {{- include "azurelustre.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/resource-policy": keep
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "azurelustre.preDeleteGuardName" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "azurelustre.preDeleteGuardName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

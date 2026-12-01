@@ -1,0 +1,75 @@
+---
+# RBAC for the pre-delete guard hook (see predelete-guard-job.yaml). These are
+# Helm pre-delete hooks with a lower hook-weight than the Job so they exist when
+# the Job runs, and are cleaned up on success (or on the next uninstall attempt).
+#
+# The ServiceAccount follows the chart convention of always being created; the
+# ClusterRole/ClusterRoleBinding are gated on rbac.create. If rbac.create=false,
+# supply the guard's volume, Node, namespace and activation Lease permissions
+# out of band.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: csi-azurelustre-predelete-guard
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/component: predelete-guard
+    app.kubernetes.io/name: azurelustre-csi-driver
+    app.kubernetes.io/part-of: azurelustre-csi-driver
+    app.kubernetes.io/version: latest
+  annotations:
+    helm.sh/hook: pre-delete
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: csi-azurelustre-predelete-guard
+  labels:
+    app.kubernetes.io/component: predelete-guard
+    app.kubernetes.io/name: azurelustre-csi-driver
+    app.kubernetes.io/part-of: azurelustre-csi-driver
+    app.kubernetes.io/version: latest
+  annotations:
+    helm.sh/hook: pre-delete
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - persistentvolumes
+      - nodes
+    verbs:
+      - list
+  - apiGroups:
+      - ""
+    resources:
+      - namespaces
+    resourceNames:
+      - azurelustre-control-f78b1d92acb5c8bd47911576df92b345
+    verbs:
+      - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: csi-azurelustre-predelete-guard
+  labels:
+    app.kubernetes.io/component: predelete-guard
+    app.kubernetes.io/name: azurelustre-csi-driver
+    app.kubernetes.io/part-of: azurelustre-csi-driver
+    app.kubernetes.io/version: latest
+  annotations:
+    helm.sh/hook: pre-delete
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: csi-azurelustre-predelete-guard
+subjects:
+  - kind: ServiceAccount
+    name: csi-azurelustre-predelete-guard
+    namespace: kube-system

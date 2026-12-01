@@ -35,14 +35,16 @@ var (
 	nodeID                       = flag.String("nodeid", "", "node id")
 	version                      = flag.Bool("version", false, "Print the version and exit.")
 	driverName                   = flag.String("drivername", azurelustre.DefaultDriverName, "name of the driver")
-	preDeleteCheck               = flag.Bool("pre-delete-check", false, "Check for driver-owned PersistentVolumes and exit")
-	preDeleteCheckTimeout        = flag.Duration("pre-delete-check-timeout", 30*time.Second, "Timeout for the pre-delete PersistentVolume check")
+	preDeleteCheck               = flag.Bool("pre-delete-check", false, "Check volumes and pause/check node activations before uninstall")
+	preDeleteActivationCheck     = flag.Bool("pre-delete-activation-check", false, "Require activation teardown checks; used alone, skip only the PV check")
+	preDeleteCheckTimeout        = flag.Duration("pre-delete-check-timeout", 30*time.Second, "Timeout for the pre-delete checks")
 	enableAzureLustreMockMount   = flag.Bool("enable-azurelustre-mock-mount", false, "Whether enable mock mount(only for testing)")
 	enableAzureLustreMockDynProv = flag.Bool("enable-azurelustre-mock-dyn-prov", false, "Whether enable mock dynamic provisioning(only for testing)")
 	allowUnadvertisedZones       = flag.Bool("allow-unadvertised-zones", false, "Allow an explicitly specified zone when SKU metadata advertises none")
 	workingMountDir              = flag.String("working-mount-dir", "/tmp", "working directory for provisioner to mount lustre filesystems temporarily")
 	removeNotReadyTaint          = flag.Bool("remove-not-ready-taint", true, "remove NotReady taint from node when node is ready")
 	preDeleteCheckFunc           = azurelustre.CheckPersistentVolumesBeforeUninstall
+	preDeleteActivationCheckFunc = azurelustre.CheckNodeActivationsBeforeUninstall
 	statusControllerOnly         = flag.Bool("status-controller-only", false, "run only the Azure Lustre node status controller")
 	nodeClientLoader             = flag.Bool("node-client-loader", false, "run the credential-free coordinated node client loader")
 
@@ -61,8 +63,15 @@ func run() error {
 		return fmt.Errorf("failed to initialize klog flags: %w", err)
 	}
 	flag.Parse()
-	if *preDeleteCheck {
-		return runPreDeleteCheck(*preDeleteCheckTimeout, *driverName, preDeleteCheckFunc)
+	if *preDeleteCheck || *preDeleteActivationCheck {
+		return runPreDeleteCheck(*preDeleteCheckTimeout, *driverName, func(ctx context.Context, name string) error {
+			if *preDeleteCheck {
+				if err := preDeleteCheckFunc(ctx, name); err != nil {
+					return err
+				}
+			}
+			return preDeleteActivationCheckFunc(ctx, os.Getenv("STATUS_CONTROLLER_ELECTION_NAMESPACE"))
+		})
 	}
 	if *version {
 		info, err := azurelustre.GetVersionYAML(*driverName)
@@ -100,7 +109,7 @@ func runPreDeleteCheck(
 		return fmt.Errorf("pre-delete check failed: %w", err)
 	}
 
-	klog.Infof("No PersistentVolumes use CSI driver %q; allowing uninstall", driverName)
+	klog.Infof("Pre-delete checks passed for CSI driver %q; allowing uninstall", driverName)
 	return nil
 }
 

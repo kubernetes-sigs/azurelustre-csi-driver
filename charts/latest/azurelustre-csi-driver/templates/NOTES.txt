@@ -23,6 +23,11 @@ including static, retained, released and unbound PVs, not only mounted volumes.
 It cannot detect CreateVolume before its PV appears.
 It fails closed if the check cannot run.
 
+After the PV check, it pauses new client-activation grants and refuses removal
+while activation reservations or Node ownership remain. Recovery and cleanup
+continue with the driver installed. Do not delete the activation ledger or
+uncordon uncertain transactions to bypass the guard.
+
 If uninstall is blocked, inspect the hook before retrying:
   kubectl -n {{ .Release.Namespace }} get jobs,pods -l app.kubernetes.io/instance={{ .Release.Name }},app.kubernetes.io/component=predelete-guard
   kubectl -n {{ .Release.Namespace }} describe jobs -l app.kubernetes.io/instance={{ .Release.Name }},app.kubernetes.io/component=predelete-guard
@@ -31,17 +36,24 @@ Failed Job TTL is {{ .Values.preDeleteGuard.ttlSecondsAfterFinished }} seconds a
 pods/logs can disappear sooner. Save diagnostics before retrying.
 After fixing the cause, retry ordinary uninstall. --no-hooks skips ALL hooks;
 use it only as an approved emergency bypass.
+If you abandon teardown, stop all uninstall attempts and follow the documented
+cancel procedure before resuming new client activations. The pause does not expire.
 {{- if not .Values.rbac.create }}
 
 WARNING: preDeleteGuard.enabled=true but rbac.create=false. Grant ServiceAccount
-'{{ include "azurelustre.preDeleteGuardName" . }}' cluster-wide list on
-persistentvolumes, or the guard will block uninstall.
+'{{ include "azurelustre.preDeleteGuardName" . }}' list on persistentvolumes/nodes,
+get on this release's control namespace, and create/get/update on its activation
+budget Lease as scoped in the guard RBAC templates, or uninstall will be blocked.
 {{- end }}
 {{- else }}
 
-WARNING: preDeleteGuard.enabled=false. No hook enforces the PV check for this
-release. Complete the safe teardown procedure before uninstalling.
+WARNING: preDeleteGuard.enabled=false. No hook enforces volume or activation
+teardown safety for this release. Complete the safe procedure before uninstalling.
 {{- end }}
+
+Helm retains any installed activation-guard Role/RoleBinding until the dedicated
+control namespace is deleted. Disabling guard/RBAC settings does not revoke them.
+See the safe teardown guidance for ownership-checked restoration or removal.
 
 For Azure-managed extensions, finish teardown before deleting the extension.
 The guard cannot preserve the Azure extension resource.
