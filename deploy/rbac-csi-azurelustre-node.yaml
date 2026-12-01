@@ -43,3 +43,76 @@ roleRef:
   kind: ClusterRole
   name: csi-azurelustre-node-role
   apiGroup: rbac.authorization.k8s.io
+---
+kind: Role
+apiVersion: rbac.authorization.k8s.io/v1
+metadata:
+  name: csi-azurelustre-node-status-role
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/name: azurelustre-csi-driver
+    app.kubernetes.io/part-of: azurelustre-csi-driver
+    app.kubernetes.io/version: latest
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - pods
+    verbs:
+      - get
+  - apiGroups:
+      - azurelustre.csi.azure.com
+    resources:
+      - azurelustrenodestatuses
+    verbs:
+      - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: node-fact-writer
+  namespace: azurelustre-facts-f78b1d92acb5c8bd47911576df92b345
+  labels:
+    app.kubernetes.io/component: node-fact
+    app.kubernetes.io/name: azurelustre-csi-driver
+    app.kubernetes.io/part-of: azurelustre-csi-driver
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update", "patch"]
+---
+kind: RoleBinding
+apiVersion: rbac.authorization.k8s.io/v1
+metadata:
+  name: csi-azurelustre-node-status-binding
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/name: azurelustre-csi-driver
+    app.kubernetes.io/part-of: azurelustre-csi-driver
+    app.kubernetes.io/version: latest
+subjects:
+  - kind: ServiceAccount
+    name: csi-azurelustre-node-sa
+    namespace: kube-system
+roleRef:
+  kind: Role
+  name: csi-azurelustre-node-status-role
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: node-fact-writer
+  namespace: azurelustre-facts-f78b1d92acb5c8bd47911576df92b345
+  labels:
+    app.kubernetes.io/component: node-fact
+    app.kubernetes.io/name: azurelustre-csi-driver
+    app.kubernetes.io/part-of: azurelustre-csi-driver
+subjects:
+  - kind: ServiceAccount
+    name: csi-azurelustre-node-sa
+    namespace: kube-system
+roleRef:
+  kind: Role
+  name: node-fact-writer
+  apiGroup: rbac.authorization.k8s.io

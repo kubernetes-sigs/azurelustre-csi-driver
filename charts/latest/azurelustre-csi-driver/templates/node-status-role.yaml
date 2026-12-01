@@ -1,0 +1,29 @@
+{{- if .Values.rbac.create }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "azurelustre.fullname" . }}-node-status-role
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "azurelustre.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get"]
+  - apiGroups: ["azurelustre.csi.azure.com"]
+    resources: ["azurelustrenodestatuses"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: node-fact-writer
+  namespace: {{ include "azurelustre.nodeFactNamespace" . }}
+  labels:
+    app.kubernetes.io/component: node-fact
+    {{- include "azurelustre.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update", "patch"]
+{{- end }}

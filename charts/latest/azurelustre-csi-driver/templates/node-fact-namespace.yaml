@@ -1,0 +1,12 @@
+{{- $name := include "azurelustre.nodeFactNamespace" . -}}
+{{- if eq $name .Release.Namespace -}}
+{{- fail "node-fact namespace must differ from the driver namespace" -}}
+{{- end -}}
+{{- include "azurelustre.validateNodeFactNamespaceOwner" (dict "existing" (lookup "v1" "Namespace" "" $name) "release" .Release) -}}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $name }}
+  labels:
+    app.kubernetes.io/component: node-fact
+    {{- include "azurelustre.labels" . | nindent 4 }}

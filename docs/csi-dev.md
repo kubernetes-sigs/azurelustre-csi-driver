@@ -144,6 +144,52 @@ clients into the build. Driver authentication and ARM clients are constructed
 directly through the Azure SDK. The root cloud-provider module remains required
 for the reused packages, so its dependency and Go-version requirements still apply.
 
+#### Status-controller leader election
+
+The node-status controller uses two replicas with active/standby coordination.
+Both replicas must not independently reconcile and garbage-collect the same
+status objects during normal operation. Fresh decisions matter particularly
+when optional mount admission is enforced: stale decisions can deny new mounts.
+The provisioner's election selects a different service and cannot substitute
+for this controller's own Lease.
+
+[node_status_service.go](../pkg/azurelustre/node_status_service.go) reuses the
+existing `client-go` dependency for Lease acquisition, renewal, retry, leadership
+callbacks, and the election health watchdog. This avoids owning a custom
+distributed renewal protocol. A single replica would remove the election
+requirement but give up the selected standby/failover behavior.
+
+The dependency surface is larger than that call site. At the pinned version,
+[leasecandidate.go](../vendor/k8s.io/client-go/tools/leaderelection/leasecandidate.go)
+is part of the same Go package and imports the umbrella
+[informer factory](../vendor/k8s.io/client-go/informers/factory.go). That generated
+factory imports resource-specific informers and listers across Kubernetes API
+groups. Go resolves imports for the package, not just the functions a caller
+uses, so ordinary Lease election also expands the vendored package closure.
+Informers watch/cache API objects; listers provide typed access to those caches.
+
+The status controller does not instantiate that factory, call `NewCandidate`,
+or enable Kubernetes coordinated leader election. Vendoring those packages
+does not start a fleet of watches, require `LeaseCandidate` permissions, or
+grant API access. Actual resource access remains controlled by the shipped
+RBAC and the controller's explicit calls.
+
+More packages still mean build, dependency-scanning, and maintenance work.
+Linker elimination of unreachable code does not establish zero binary or
+memory overhead; file counts are not measurements of those costs. Review
+upstream API compatibility and security fixes when updating dependencies.
+Keep the vendor tree reproducible with `go mod vendor`; trimming upstream
+files by hand would introduce a locally maintained fork.
+
+The [elector](../vendor/k8s.io/client-go/tools/leaderelection/leaderelection.go)
+does not guarantee fencing against every possible overlapping leader. We still
+own reconciliation cancellation, scoped permissions, health checks, and safe
+write behavior. The controller does not release the Lease early on shutdown,
+so a successor waits for expiry rather than immediately overlapping potentially
+in-flight writes. Election alone must not authorize disruptive client changes.
+For namespace ownership, migration, and failover behavior, see
+[status-controller availability and permissions](../charts/README.md#status-controller-availability-and-permissions).
+
 #### Automated dependency updates
 
 [Dependabot](../.github/dependabot.yml) opens routine Go version updates against
