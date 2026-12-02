@@ -62,6 +62,9 @@ jobs:
           export PATH=$PATH:$HOME/.local/bin
           make container
 
+      - name: Check Ubuntu mirror handling in the built images
+        run: make test-ubuntu-mirror-images
+
       - name: Upload coverage to Coveralls
         uses: coverallsapp/github-action@648a8eb78e6d50909eff900e4ec85cab4524a45b  # v2.3.6
         with:

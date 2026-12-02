@@ -63,6 +63,7 @@ ALL_FLAVORS := $(AMD64_ONLY_FLAVORS) $(ALL_ARCHES_FLAVORS)
 SRC_IMAGE_jammy := ubuntu:22.04
 SRC_IMAGE_noble := ubuntu:24.04
 SRC_IMAGE_azurelinux3 := mcr.microsoft.com/azurelinux/base/core:3.0
+export UBUNTU_BUILD_MIRROR ?=
 
 # Per-flavor Dockerfile override. Defaults to the shared Dockerfile.
 DOCKERFILE = ./pkg/azurelustreplugin/Dockerfile
@@ -106,6 +107,10 @@ sanity-test: azurelustre
 .PHONY: sanity-test-local
 sanity-test-local:
 	go test -v -timeout=30m ./test/sanity_local -ginkgo.skip="should fail when requesting to create a volume with already existing name and different capacity|should fail when the requested volume does not exist|should fail when volume with single node single writer access mode is already mounted at a different target path"
+
+.PHONY: test-ubuntu-mirror-images
+test-ubuntu-mirror-images:
+	bash test/ubuntu-mirror-image.sh $(addprefix $(IMAGE_TAG)-,$(filter jammy noble,$(FLAVORS)))
 
 .PHONY: e2e-test
 e2e-test:
@@ -171,7 +176,8 @@ check-flavor = $(if $(filter $1,$(FLAVORS)),,$(error '$1' is not a known flavor 
 
 docker-build-%: FORCE
 	$(call check-flavor,$*)
-	docker build --platform=linux/$(ARCH) -t $(IMAGE_TAG)-$* --build-arg srcImage=$(SRC_IMAGE_$*) --output=type=docker -f $(call dockerfile-for,$*) .
+	docker build --platform=linux/$(ARCH) -t $(IMAGE_TAG)-$* --build-arg srcImage=$(SRC_IMAGE_$*) \
+		$(if $(filter jammy noble,$*),--build-arg UBUNTU_BUILD_MIRROR) --output=type=docker -f $(call dockerfile-for,$*) .
 
 .PHONY: push
 push: $(addprefix push-,$(FLAVORS))
