@@ -531,6 +531,55 @@ func TestComputeNodeStatusClassifiesCompatibleSkew(t *testing.T) {
 	}
 }
 
+func TestComputeNodeStatusRejectsInvalidReporterLeases(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		change func(*coordinationv1.Lease)
+	}{
+		{"missing renewal", func(lease *coordinationv1.Lease) { lease.Spec.RenewTime = nil }},
+		{"missing duration", func(lease *coordinationv1.Lease) { lease.Spec.LeaseDurationSeconds = nil }},
+		{"zero duration", func(lease *coordinationv1.Lease) { *lease.Spec.LeaseDurationSeconds = 0 }},
+		{"excessive duration", func(lease *coordinationv1.Lease) { *lease.Spec.LeaseDurationSeconds = nodeFactLeaseDuration + 1 }},
+		{"future renewal", func(lease *coordinationv1.Lease) {
+			lease.Spec.RenewTime = &metav1.MicroTime{Time: time.Now().Add(time.Hour)}
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			node, pod, lease, daemonset, _ := testNodeStatusObjects("driver")
+			policy, err := parseCompatibilityPolicy([]byte(testEnforcedCompatibilityPolicy))
+			require.NoError(t, err)
+			test.change(lease)
+			result := (&Driver{}).computeNodeStatus(node, pod, lease, policy, nil,
+				map[string]string{daemonset.Name: "desired-hash"})
+			assert.Equal(t, "Stale", result.reporterFreshness)
+			assert.Equal(t, "ClientUnknown", result.clientCompatibility)
+			assert.Equal(t, "Denied", result.mountAdmission, "invalid heartbeat metadata cannot authorize new mounts")
+		})
+	}
+}
+
+func TestComputeNodeStatusRejectsMalformedImageDigests(t *testing.T) {
+	for _, role := range []string{"driver", "loader"} {
+		t.Run(role, func(t *testing.T) {
+			node, pod, lease, daemonset, _ := testNodeStatusObjects("driver")
+			policy, err := parseCompatibilityPolicy([]byte(testEnforcedCompatibilityPolicy))
+			require.NoError(t, err)
+			image := "docker-pullable://image@sha256:" + strings.Repeat("g", 64)
+			lease.Annotations[nodeFactAnnotationPrefix+role+"-image-id"] = image
+			if role == "driver" {
+				pod.Status.ContainerStatuses[0].ImageID = image
+			} else {
+				pod.Status.InitContainerStatuses[0].ImageID = image
+			}
+			result := (&Driver{}).computeNodeStatus(node, pod, lease, policy, nil,
+				map[string]string{daemonset.Name: "desired-hash"})
+			assert.Equal(t, "Current", result.reporterFreshness)
+			assert.Equal(t, "Unknown", result.securityCompliance)
+			assert.Equal(t, "Denied", result.mountAdmission, "matching identities do not make a malformed digest trustworthy")
+		})
+	}
+}
+
 func TestComputeNodeStatusAllowsFiniteLegacyBootstrap(t *testing.T) {
 	namespace := "kube-system"
 	node, pod, _, daemonset, revision := testNodeStatusObjects(namespace)
@@ -556,6 +605,18 @@ func TestComputeNodeStatusAllowsFiniteLegacyBootstrap(t *testing.T) {
 	status := driver.computeNodeStatus(node, pod, nil, policy, nil, desiredRevisions)
 	if status.clientCompatibility != "LegacyBootstrapCompatible" || status.mountAdmission != "Allowed" {
 		t.Fatalf("bootstrap status = client %q, admission %q", status.clientCompatibility, status.mountAdmission)
+	}
+
+	for _, image := range []string{"example.invalid/azurelustre:other", ""} {
+		unapproved := pod.DeepCopy()
+		if image == "" {
+			unapproved.Spec.Containers = nil
+		} else {
+			unapproved.Spec.Containers[0].Image = image
+		}
+		status = driver.computeNodeStatus(node, unapproved, nil, policy, nil, desiredRevisions)
+		assert.Equal(t, "Denied", status.mountAdmission, "bootstrap requires the allowlisted driver image, not just its digest")
+		assert.Equal(t, "ClientUnknown", status.clientCompatibility)
 	}
 
 	policy.Bootstrap.ExpiresAt = time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)

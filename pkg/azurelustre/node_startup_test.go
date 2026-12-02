@@ -38,7 +38,9 @@ import (
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
 	mount "k8s.io/mount-utils"
 )
 
@@ -263,6 +265,13 @@ func TestNodeStartupRetainsTaintUntilRuntimeRecovery(t *testing.T) {
 		Key: DefaultDriverName + AgentNotReadyNodeTaintKeySuffix, Effect: corev1.TaintEffectNoSchedule,
 	}}}}
 	client := fake.NewSimpleClientset(node)
+	var patches atomic.Int32
+	client.PrependReactor("patch", "nodes", func(clienttesting.Action) (bool, runtime.Object, error) {
+		if patches.Add(1) == 1 {
+			return true, nil, errors.New("temporary node API failure")
+		}
+		return false, nil, nil
+	})
 	driver := &Driver{
 		CSIDriver:           CSIDriver{Name: DefaultDriverName, NodeID: node.Name},
 		nodeStartup:         s,
@@ -282,6 +291,7 @@ func TestNodeStartupRetainsTaintUntilRuntimeRecovery(t *testing.T) {
 		current, err := client.CoreV1().Nodes().Get(t.Context(), node.Name, metav1.GetOptions{})
 		return err == nil && len(current.Spec.Taints) == 0
 	}, time.Second, time.Millisecond)
+	assert.Equal(t, int32(2), patches.Load(), "ready startup must retry a failed taint removal")
 	healthy.Store(false)
 	require.Eventually(t, func() bool { return !s.isReady() }, time.Second, time.Millisecond)
 }
@@ -356,4 +366,51 @@ func TestNewNodeStartupClearsStalePackages(t *testing.T) {
 	t.Setenv("POD_UID", "")
 	_, err = newNodeStartup(dir, "2.17.0_test")
 	require.Error(t, err)
+}
+
+func TestNewNodeStartupRejectsInvalidStorage(t *testing.T) {
+	t.Setenv("POD_UID", uuid.New())
+	dir := t.TempDir()
+	file := filepath.Join(dir, "file")
+	require.NoError(t, os.WriteFile(file, nil, 0o600))
+	blocked := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(blocked, "driver-ready", "child"), 0o700))
+	for _, test := range []struct{ name, path string }{
+		{"relative", "relative/startup"},
+		{"filesystem root", "/"},
+		{"missing", filepath.Join(dir, "missing")},
+		{"file", file},
+		{"unclearable predecessor readiness", blocked},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			startup, err := newNodeStartup(test.path, "2.17.0_current")
+			require.Error(t, err)
+			assert.Nil(t, startup, "unsafe startup storage must not produce a worker")
+		})
+	}
+}
+
+func TestNodeStartupPersistenceFailureRevokesReadiness(t *testing.T) {
+	for _, failure := range []string{"missing directory", "blocked readiness target"} {
+		t.Run(failure, func(t *testing.T) {
+			startup := testNodeStartup(t)
+			writeTestRuntimeReady(t, startup)
+			require.True(t, startup.isReady())
+			if failure == "missing directory" {
+				startup.dir = filepath.Join(t.TempDir(), "missing")
+			} else {
+				require.NoError(t, os.Remove(filepath.Join(startup.dir, "driver-ready")))
+				require.NoError(t, os.MkdirAll(filepath.Join(startup.dir, "driver-ready", "child"), 0o700))
+			}
+			driver := &Driver{nodeStartup: startup}
+			stop := driver.startNodeStartup(t.Context())
+			t.Cleanup(stop)
+			require.Eventually(t, func() bool { return !startup.isReady() }, time.Second, time.Millisecond)
+			require.Error(t, driver.checkNodeStartup(), "successful runtime probes cannot override a failed readiness write")
+			stop()
+			temporary, err := filepath.Glob(filepath.Join(startup.dir, ".driver-ready-*"))
+			require.NoError(t, err)
+			assert.Empty(t, temporary, "failed publication must not leave temporary readiness records")
+		})
+	}
 }

@@ -185,6 +185,70 @@ func TestWriteNodeStatusRefreshesOnlyOnConflict(t *testing.T) {
 	}
 }
 
+func TestWriteNodeStatusHandlesRefreshFailureAfterConflict(t *testing.T) {
+	for _, deleted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("deleted=%t", deleted), func(t *testing.T) {
+			snapshot := testStatusSnapshot("node", "node-uid")
+			client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), snapshot.DeepCopy())
+			refreshError := apierrors.NewForbidden(nodeStatusGVR.GroupResource(), "node", errors.New("access revoked"))
+			if !deleted {
+				client.PrependReactor("get", "azurelustrenodestatuses",
+					func(clienttesting.Action) (bool, runtime.Object, error) { return true, nil, refreshError })
+			}
+			updates := 0
+			client.PrependReactor("update", "azurelustrenodestatuses", func(clienttesting.Action) (bool, runtime.Object, error) {
+				updates++
+				if updates != 1 {
+					return false, nil, nil
+				}
+				if deleted {
+					if err := client.Tracker().Delete(nodeStatusGVR, "driver", "node"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return true, nil, apierrors.NewConflict(nodeStatusGVR.GroupResource(), "node", errors.New("injected conflict"))
+			})
+			driver := &Driver{dynamicClient: client, podNamespace: "driver"}
+			err := driver.writeNodeStatus(t.Context(), computedNodeStatus{
+				nodeName: "node", nodeUID: "node-uid", mountAdmission: "Denied",
+			}, snapshot)
+			if !deleted {
+				if !errors.Is(err, refreshError) || updates != 1 {
+					t.Fatalf("failed refresh must stop writes: error=%v updates=%d", err, updates)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			object, err := client.Resource(nodeStatusGVR).Namespace("driver").Get(t.Context(), "node", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if admission, _, err := unstructured.NestedString(object.Object, "status", "mountAdmission"); err != nil || admission != "Denied" {
+				t.Fatalf("recreated status lost current admission: %q, %v", admission, err)
+			}
+		})
+	}
+}
+
+func TestWriteNodeStatusStopsOnCancellation(t *testing.T) {
+	client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	driver := &Driver{dynamicClient: client, podNamespace: "driver"}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err := driver.runNodeStatusJobs(ctx, []nodeStatusJob{{
+		name: "node",
+		run: func(ctx context.Context) error {
+			cancel()
+			return driver.writeNodeStatus(ctx, computedNodeStatus{nodeName: "node", nodeUID: "node-uid"}, nil)
+		},
+	}})
+	if !errors.Is(err, context.Canceled) || len(client.Actions()) != 0 {
+		t.Fatalf("canceled reconciliation must not write: error=%v actions=%v", err, client.Actions())
+	}
+}
+
 func TestWriteNodeStatusCreateRace(t *testing.T) {
 	client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), testStatusSnapshot("node", "old-uid"))
 	driver := &Driver{dynamicClient: client, podNamespace: "driver"}

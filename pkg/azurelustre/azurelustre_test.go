@@ -48,6 +48,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 	kubefake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	mount "k8s.io/mount-utils"
 	"sigs.k8s.io/azurelustre-csi-driver/pkg/util"
 	azureconfig "sigs.k8s.io/cloud-provider-azure/pkg/provider/config"
@@ -338,6 +339,61 @@ func TestNewDriver(t *testing.T) {
 	assert.False(t, d.enableAzureLustreMockMount, "enableAzureLustreMockMount should be false")
 	assert.True(t, d.removeNotReadyTaint, "removeNotReadyTaint should be true")
 	assert.True(t, d.allowUnadvertisedZones, "allowUnadvertisedZones should be true")
+}
+
+func TestNewDriverCleanupStartupConfiguration(t *testing.T) {
+	for _, test := range []struct {
+		name, nodeID, wantError string
+		statusOnly, missingDir  bool
+	}{
+		{name: "node", nodeID: fakeNodeID},
+		{name: "controller", wantError: "only supported by the node driver"},
+		{name: "status controller with node ID", nodeID: fakeNodeID, statusOnly: true, wantError: "only supported by the node driver"},
+		{name: "missing startup directory", nodeID: fakeNodeID, missingDir: true, wantError: "no such file or directory"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv(DefaultAzureConfigFileEnv, filepath.Join(t.TempDir(), "missing.json"))
+			t.Setenv("POD_UID", "00000000-0000-0000-0000-000000000001")
+			t.Setenv("LUSTRE_VERSION", "2.17.0")
+			t.Setenv("CLIENT_SHA_SUFFIX", "current")
+			t.Setenv("NODE_FLAVOR", "jammy")
+			dir := t.TempDir()
+			if test.missingDir {
+				dir = filepath.Join(dir, "missing")
+			} else {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "driver-ready"), []byte("stale"), 0o600))
+			}
+			driver, err := NewDriver(t.Context(), &DriverOptions{
+				NodeID: test.nodeID, DriverName: fakeDriverName,
+				EnableAzureLustreMockDynProv: true, NodeStartupDir: dir,
+				StatusControllerOnly: test.statusOnly,
+			})
+			if test.wantError != "" {
+				require.ErrorContains(t, err, test.wantError)
+				assert.Nil(t, driver, "invalid startup must not return a usable driver")
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, driver.nodeStartup)
+			assert.NoFileExists(t, filepath.Join(dir, "driver-ready"), "construction must invalidate predecessor readiness")
+			assert.False(t, driver.nodeStartup.isReady())
+			driver.nodeFactReadFile = func(string) ([]byte, error) { return []byte("2.17.0_current"), nil }
+			driver.mountAdmissionReadFile = func(string) ([]byte, error) { return []byte(testCompatibilityPolicy), nil }
+			observation, err := driver.nodeStartup.observeRuntime()
+			require.NoError(t, err, "startup must be wired to the driver's live compatibility observer")
+			assert.Equal(t, "2.17.0_current", observation.loadedClient)
+			assert.NotEmpty(t, observation.policyFingerprint)
+		})
+	}
+}
+
+func TestNewDriverStatusControllerRequiresClusterConfiguration(t *testing.T) {
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "")
+	driver, err := NewDriver(t.Context(), &DriverOptions{StatusControllerOnly: true})
+	require.ErrorIs(t, err, rest.ErrNotInCluster)
+	require.ErrorContains(t, err, "get status-controller in-cluster config")
+	assert.Nil(t, driver)
 }
 
 type azureTestTransportFunc func(*http.Request) (*http.Response, error)
