@@ -28,6 +28,7 @@ cd "${PKG_ROOT}"
 "${PKG_ROOT}"/hack/verify-shellcheck.sh
 "${PKG_ROOT}"/hack/verify-entrypoint-safety.sh
 "${PKG_ROOT}"/hack/verify-long-haul-upgrade.sh
+"${PKG_ROOT}"/hack/verify-ubuntu-mirror-budget.sh
 "${PKG_ROOT}"/hack/verify-markdownlint.sh
 "${PKG_ROOT}"/hack/verify-helm-chart-files.sh
 "${PKG_ROOT}"/hack/verify-predelete-guard.sh

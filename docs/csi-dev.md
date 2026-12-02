@@ -207,6 +207,25 @@ ceiling. CI still checks every candidate. This policy does not change the GitHub
 Actions configuration or security-update behavior; the non-default target branch
 scopes these settings to routine version updates.
 
+### Ubuntu mirror startup tests
+
+`go test ./pkg/azurelustreplugin -run '^TestMirrorSelectionHTTP$'` uses real
+curl on loopback to check range responses and skipping a previously failed
+mirror. [verify-ubuntu-mirror-budget.sh](../hack/verify-ubuntu-mirror-budget.sh)
+tests the acquisition deadlines directly in Bash as part of `make verify`.
+The Linux probe test uses `/bin/bash` and looks for curl and GNU `timeout` in
+`/usr/bin` and `/bin`. Neither check needs Docker, APT, or a public mirror.
+
+After `make container`, run `make test-ubuntu-mirror-images` (also run by Linux
+CI). With networking disabled, the check uses `apt-get --print-uris update` to
+verify the Ubuntu and third-party source URLs. It also runs `--download` with
+real APT and no remote indexes: a one-time update failure must switch mirrors
+and recover with two already-installed packages. A missing second package must
+trigger a retry on the alternate and fail when the budget expires. Neither
+case downloads or installs a `.deb`.
+See [Ubuntu startup diagnostics](csi-debug.md#slow-ubuntu-package-downloads-during-startup)
+for the selection and retry policy.
+
 ### Verify Helm chart source changes
 
 The repository stores one unpackaged chart source at
@@ -271,6 +290,25 @@ az acr task create --name purge-old-images \
 
 Note: This builds images from the local Dockerfile for development and testing.
 Production images are built through DALEC (see below).
+
+#### Ubuntu build mirror
+
+Local Docker builds use the base image's APT sources by default. To build the
+driver and all amd64 images locally, using Azure's mirror for the Ubuntu images:
+
+```sh
+make container UBUNTU_BUILD_MIRROR=http://azure.archive.ubuntu.com/ubuntu/
+```
+
+For a single Ubuntu image, run `make quicklustre` first, then pass the same
+setting to `make docker-build-jammy` or `make docker-build-noble`.
+
+Supply a repository URL that serves the base, updates, backports, and security suites for the target
+architecture. For Noble on ARM64, use `http://azure.ports.ubuntu.com/ubuntu-ports/`
+to select Azure. Do not include credentials in a Docker build argument.
+The build uses the specified mirror without probing or switching. The finished
+image retains its original APT sources, and node startup still selects its own
+mirrors. Azure Linux and production DALEC builds are unaffected.
 
 &nbsp;
 

@@ -345,13 +345,9 @@ function setup_pmc_repo_ubuntu() {
     ARCH="arm64"
   fi
 
-  # Prefer the Ubuntu CDN; keep the Azure mirror as a lower-priority apt fallback.
-  /app/useAzureAptMirror.sh
-
   echo "$(date -u) Adding Microsoft package repository for Lustre client modules, architecture=${ARCH}."
-  curl -sL https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor | tee /etc/apt/trusted.gpg.d/microsoft.gpg > /dev/null
+  curl -fsSL --connect-timeout 5 --max-time 30 https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor | tee /etc/apt/trusted.gpg.d/microsoft.gpg > /dev/null
   echo "deb [arch=${ARCH}] https://packages.microsoft.com/repos/amlfs-${osReleaseCodeName}/ ${osReleaseCodeName} main" | tee /etc/apt/sources.list.d/amlfs.list
-  apt-get update
 }
 
 # ---- package install (per OS) ----
@@ -397,6 +393,15 @@ function prepare_depmod_stub() {
   fi
 }
 
+function repair_interrupted_dpkg() {
+  if [[ "${AZURELUSTRE_CSI_ROLE:-}" == driver-utils ]] && compgen -G '/var/lib/dpkg/updates/[0-9]*' >/dev/null; then
+    # APT refuses an interrupted journal even for download-only acquisition.
+    if ! DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold --configure -a; then
+      echo "$(date -u) dpkg recovery left pending configuration; allowing APT to resolve the requested packages and dependencies."
+    fi
+  fi
+}
+
 # install_pkg runs the OS-native package installer for the given package(s).
 function install_pkg() {
   if [[ "${osFamily}" == "azurelinux" ]]; then
@@ -406,16 +411,11 @@ function install_pkg() {
     if [[ "${AZURELUSTRE_CSI_ROLE:-}" == driver-utils ]]; then
       # APT's PTY child starts a new session, escaping the worker's group kill.
       supervised_options=(-o DPkg::Use-Pty=0)
-      if compgen -G '/var/lib/dpkg/updates/[0-9]*' >/dev/null; then
-        # A killed transaction leaves a journal that APT will refuse to open.
-        if ! DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold --configure -a; then
-          echo "$(date -u) dpkg recovery left pending configuration; allowing APT to resolve the requested packages and dependencies."
-        fi
-      fi
     fi
+    repair_interrupted_dpkg
     # grub issue
     # https://stackoverflow.com/questions/40748363/virtual-machine-apt-get-grub-issue/40751712
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o DPkg::options::="--force-confdef" -o DPkg::options::="--force-confold" "${supervised_options[@]}" "$@"
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-download --no-install-recommends -o DPkg::options::="--force-confdef" -o DPkg::options::="--force-confold" "${supervised_options[@]}" "$@"
   fi
 }
 
@@ -461,21 +461,35 @@ function evict_old_lustre() {
   remove_installed_lustre_packages
 }
 
-# retry_install runs an install command with bounded retries and exponential
-# backoff. Before each retry it invokes the named on-failure hook (if any).
+# retry_install downloads Ubuntu packages before entering dpkg. Download
+# failures leave packages and modules unchanged. Installation failures have
+# bounded retries and exponential backoff; the hook runs before each retry.
 # Refusal or failure by the hook leaves the resident client intact and does not
 # prevent the remaining non-destructive install attempts. The hook is never run
 # after the final failure because there is no subsequent attempt to repair.
 # Returns non-zero if all attempts fail.
 #   $1     - name of on-failure hook function, or "" for none
-#   $2...  - install command and arguments
+#   $2...  - packages to install
 function retry_install() {
   local on_failure="$1"
   shift
   local tries=3
   local sleep_before_retry=15
+  local acquisition_deadline=$((SECONDS + 480)) remaining
   while [[ tries -gt 0 ]]; do
-    if "$@"; then
+    if [[ "${osFamily}" == "ubuntu" ]]; then
+      repair_interrupted_dpkg
+      remaining=$((acquisition_deadline - SECONDS))
+      if ((remaining <= 0)); then
+        echo "$(date -u) Error: Ubuntu package acquisition exhausted its time budget."
+        return 1
+      fi
+      if ! /app/useAzureAptMirror.sh --download "${remaining}" "$@"; then
+        echo "$(date -u) Error downloading Lustre client packages; leaving installed packages and loaded modules unchanged."
+        return 1
+      fi
+    fi
+    if install_pkg "$@"; then
       return 0
     fi
     tries=$((tries - 1))
@@ -512,7 +526,7 @@ function install_lustre_client() {
   fi
 
   echo "$(date -u) Installing Lustre client packages for OS=${osFamily}, kernel=$(uname -r): ${spec[*]}"
-  if ! retry_install "${on_failure}" install_pkg "${spec[@]}"; then
+  if ! retry_install "${on_failure}" "${spec[@]}"; then
     echo "$(date -u) Error: Could not install necessary Lustre packages for: ${spec[*]}"
     echo "$(date -u) Note: the package manager cannot distinguish an unavailable package version from an unreachable package repository -- a 'package not found' above can mean either. Check connectivity to packages.microsoft.com before concluding the version is wrong."
     return 1

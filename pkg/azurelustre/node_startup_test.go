@@ -17,11 +17,13 @@ limitations under the License.
 package azurelustre
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -314,6 +316,33 @@ func TestStartupCommandCancellation(t *testing.T) {
 	err := runStartupCommand(exec.CommandContext(ctx, "sleep", "30"))
 	require.Error(t, err)
 	assert.Less(t, time.Since(start), 5*time.Second, "owned command must stop on cancellation")
+}
+
+func TestStartupAcquisitionProcessGroup(t *testing.T) {
+	for _, role := range []string{"driver-utils", "loader"} {
+		t.Run(role, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "bash", "-euc", `
+source ../azurelustreplugin/useAzureAptMirror.sh
+run_with_timeout "$((SECONDS + 10))" 5 bash -c 'ps -o pgid= -p "$$"'
+:`)
+			cmd.Env = append(os.Environ(), "AZURELUSTRE_CSI_ROLE="+role)
+			var output bytes.Buffer
+			cmd.Stdout = &output
+			cmd.Stderr = &output
+			err := runStartupCommand(cmd)
+			require.NoError(t, err, output.String())
+			group := strings.TrimSpace(output.String())
+			if role == "driver-utils" {
+				assert.Equal(t, strconv.Itoa(cmd.Process.Pid), group,
+					"acquisition children must remain in the driver's cancellable process group")
+			} else {
+				assert.NotEqual(t, strconv.Itoa(cmd.Process.Pid), group,
+					"unsupervised acquisition must retain timeout's own process group")
+			}
+		})
+	}
 }
 
 func TestNewNodeStartupClearsStalePackages(t *testing.T) {

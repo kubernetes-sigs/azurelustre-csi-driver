@@ -77,31 +77,76 @@ run_evict_scenario "2.15.7_33_g79ddf99" true 1 0
 run_evict_scenario "" true 1 0
 run_evict_scenario "" false 0 1
 
-install_attempts=0
-eviction_attempts=0
-
-function failing_install() {
-  install_attempts=$((install_attempts + 1))
-  return 1
-}
-
-function refusing_eviction() {
-  eviction_attempts=$((eviction_attempts + 1))
-  return 1
+function /app/useAzureAptMirror.sh() {
+  [[ "$1" == --download && "$2" -gt 0 ]] || fail "invalid acquisition arguments"
+  [[ "${*: -1}" == test-package ]] || fail "lost acquisition package"
 }
 
 function sleep() {
   :
 }
 
-result=0
-retry_install refusing_eviction failing_install >/dev/null 2>&1 || result=$?
-assert_equal "1" "${result}" "retry_install should report exhausted attempts"
-assert_equal "3" "${install_attempts}" "retry_install attempt count"
-assert_equal "2" "${eviction_attempts}" "eviction should run only before a retry"
+function run_failed_install_scenario() (
+  local AZURELUSTRE_CSI_ROLE=loader
+  local install_attempts=0 eviction_attempts=0 result=0
+  function install_pkg() {
+    install_attempts=$((install_attempts + 1))
+    return 1
+  }
+  # shellcheck disable=SC2329 # retry_install invokes this callback by name.
+  function refusing_eviction() {
+    eviction_attempts=$((eviction_attempts + 1))
+    return 1
+  }
+  retry_install refusing_eviction test-package >/dev/null 2>&1 || result=$?
+  assert_equal "1" "${result}" "retry_install should report exhausted attempts"
+  assert_equal "3" "${install_attempts}" "retry_install attempt count"
+  assert_equal "2" "${eviction_attempts}" "eviction should run only before a retry"
+)
+
+run_failed_install_scenario
+
+function run_failed_download_scenario() (
+  local AZURELUSTRE_CSI_ROLE=loader
+  function /app/useAzureAptMirror.sh() { return 1; }
+  function install_pkg() { fail "download failure must not enter the installer"; }
+  # shellcheck disable=SC2329 # Sentinel for a forbidden download-failure callback.
+  function evict_old_lustre() { fail "download failure must not invoke eviction"; }
+  local result=0
+  retry_install evict_old_lustre test-package >/dev/null 2>&1 || result=$?
+  assert_equal "1" "${result}" "download failure must fail the install attempt"
+)
+
+run_failed_download_scenario
+
+function run_acquisition_repair_scenario() (
+  local AZURELUSTRE_CSI_ROLE=driver-utils
+  local journal_present=true calls=""
+  function compgen() {
+    [[ "$*" == "-G /var/lib/dpkg/updates/[0-9]*" ]] || fail "unexpected journal query"
+    [[ "${journal_present}" == true ]]
+  }
+  function dpkg() {
+    [[ "$*" == "--force-confdef --force-confold --configure -a" ]] || fail "unsafe dpkg repair"
+    journal_present=false
+    calls+=" repair"
+  }
+  function /app/useAzureAptMirror.sh() {
+    [[ "${journal_present}" == false ]] || fail "APT acquisition must follow interrupted transaction repair"
+    calls+=" acquire"
+  }
+  function install_pkg() {
+    calls+=" install"
+  }
+  retry_install "" test-package
+  assert_equal " repair acquire install" "${calls}" "package acquisition recovery order"
+)
+
+run_acquisition_repair_scenario
 
 # shellcheck disable=SC2329 # Full installation dispatches these mock callbacks indirectly.
 function run_failed_loader_install_scenario() (
+  local AZURELUSTRE_CSI_ROLE=loader
   local install_attempts=0 removals=0 unload_attempts=0
   function setup_pmc_repo() { :; }
   function full_package_spec() { echo test-package; }
@@ -144,6 +189,7 @@ function run_supervised_apt_scenario() (
   }
   function apt-get() {
     installs=$((installs + 1))
+    [[ " $* " == *" --no-download "* ]] || fail "installation must use acquired packages"
     [[ " $* " != *" DPkg::Use-Pty=0 "* ]] || supervised_pty=true
     [[ "${*: -1}" == test-package ]] || fail "lost requested package"
     return "${install_result}"
