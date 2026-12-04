@@ -27,6 +27,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -51,6 +52,121 @@ func testClientStartup(t *testing.T) *clientStartup {
 		retryDelay:    time.Millisecond,
 		probeInterval: time.Millisecond,
 	}
+}
+
+func TestClientStartupConstructionValidatesIdentityAndClearsOldReadiness(t *testing.T) {
+	_, err := newClientStartup(t.TempDir(), "2.17.0_target", nil)
+	require.ErrorContains(t, err, "private /run/azurelustre-startup volume")
+	for _, scenario := range []string{"valid", "invalid boot", "invalid Pod", "missing desired build", "readiness cannot be cleared"} {
+		t.Run(scenario, func(t *testing.T) {
+			dir := t.TempDir()
+			boot, pod, desired := uuid.New(), uuid.New(), "2.17.0_target"
+			ready := filepath.Join(dir, "driver-ready")
+			require.NoError(t, os.WriteFile(ready, []byte("old Pod and boot"), 0o600))
+			switch scenario {
+			case "invalid boot":
+				boot = "invalid"
+			case "invalid Pod":
+				pod = ""
+			case "missing desired build":
+				desired = ""
+			case "readiness cannot be cleared":
+				require.NoError(t, os.Remove(ready))
+				require.NoError(t, os.Mkdir(ready, 0o700))
+				require.NoError(t, os.WriteFile(filepath.Join(ready, "blocker"), nil, 0o600))
+			}
+			s, err := newClientStartupState(dir, desired, []string{"2.17.0_resident"}, boot, pod)
+			if scenario != "valid" {
+				require.Error(t, err)
+				if s != nil {
+					require.Error(t, (&Driver{clientStartup: s}).checkClientStartup())
+				}
+				return
+			}
+			require.NoError(t, err)
+			require.NoFileExists(t, ready, "a new Pod must not adopt a predecessor's readiness")
+			require.Error(t, (&Driver{clientStartup: s}).checkClientStartup(), "construction alone cannot authorize fresh mounts")
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			require.ErrorIs(t, s.install(ctx), context.Canceled, "the production installer must honor cancellation before executing")
+			require.ErrorIs(t, s.probe(ctx), context.Canceled, "the production probe must honor cancellation before executing")
+			for _, loaded := range []string{desired, "2.17.0_resident", "2.17.0_unqualified"} {
+				s.readFile = func(string) ([]byte, error) { return []byte(loaded), nil }
+				_, err := s.loadedClient()
+				if loaded == "2.17.0_unqualified" {
+					require.Error(t, err)
+				} else {
+					require.NoError(t, err)
+				}
+			}
+		})
+	}
+}
+
+func TestClientStartupRefusesReadinessWhenPersistenceFails(t *testing.T) {
+	for _, scenario := range []string{"state directory missing", "readiness replaced by directory"} {
+		t.Run(scenario, func(t *testing.T) {
+			s := testClientStartup(t)
+			s.ready.Store(&clientRuntimeObservation{loaded: "2.17.0_resident", at: time.Now()})
+			if scenario == "state directory missing" {
+				require.NoError(t, os.Remove(s.dir))
+			} else {
+				ready := filepath.Join(s.dir, "driver-ready")
+				require.NoError(t, os.Mkdir(ready, 0o700))
+				require.NoError(t, os.WriteFile(filepath.Join(ready, "blocker"), nil, 0o600))
+			}
+			var readyCalls atomic.Int32
+			s.onReady = func() { readyCalls.Add(1) }
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					s.run(ctx)
+				}()
+				synctest.Wait()
+				require.Nil(t, s.ready.Load())
+				require.Error(t, (&Driver{clientStartup: s}).checkClientStartup())
+				require.Zero(t, readyCalls.Load(), "failed persistence must not trigger ready-side effects")
+				cancel()
+				<-done
+			})
+			matches, err := filepath.Glob(filepath.Join(s.dir, ".driver-ready-*"))
+			require.NoError(t, err)
+			require.Empty(t, matches)
+		})
+	}
+}
+
+func TestClientStartupRejectsClientChangeDuringProbe(t *testing.T) {
+	s := testClientStartup(t)
+	var reads atomic.Int32
+	s.readFile = func(string) ([]byte, error) {
+		if reads.Add(1) == 1 {
+			return []byte("2.17.0_resident"), nil
+		}
+		return []byte("2.17.0_target"), nil
+	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.run(ctx)
+		}()
+		synctest.Wait()
+		require.Nil(t, s.ready.Load(), "a probe spanning two different qualified builds is not verification")
+		require.NoFileExists(t, filepath.Join(s.dir, "driver-ready"))
+		time.Sleep(s.probeInterval)
+		synctest.Wait()
+		observation := s.ready.Load()
+		require.NotNil(t, observation, "a subsequent stable observation must recover without restart")
+		require.Equal(t, "2.17.0_target", observation.loaded)
+		cancel()
+		<-done
+	})
 }
 
 func TestCleanupCapableClientStartupRPCRecovery(t *testing.T) {

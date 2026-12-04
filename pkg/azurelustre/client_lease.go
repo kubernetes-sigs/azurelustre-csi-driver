@@ -38,6 +38,10 @@ const (
 // Only the node driver has API credentials. The loader owns the request and
 // the driver acknowledges that exact request only after the API commits it.
 func (d *Driver) runClientLease(ctx context.Context) {
+	d.runClientLeaseWithReader(ctx, os.ReadFile)
+}
+
+func (d *Driver) runClientLeaseWithReader(ctx context.Context, readFile func(string) ([]byte, error)) {
 	leaseName := os.Getenv(clientUpgradeLeaseNameEnv)
 	if leaseName == "" {
 		klog.Errorf("%s is not set; voluntary Lustre client switches cannot acquire a Lease", clientUpgradeLeaseNameEnv)
@@ -46,7 +50,7 @@ func (d *Driver) runClientLease(ctx context.Context) {
 	first := true
 	for ctx.Err() == nil {
 		attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err := d.syncClientLease(attempt, leaseName, first)
+		err := d.syncClientLease(attempt, leaseName, first, readFile)
 		cancel()
 		if err != nil {
 			klog.Errorf("Could not coordinate a Lustre client switch (compatible mounts remain available): %v", err)
@@ -61,10 +65,10 @@ func (d *Driver) runClientLease(ctx context.Context) {
 	}
 }
 
-func (d *Driver) syncClientLease(ctx context.Context, leaseName string, first bool) error {
+func (d *Driver) syncClientLease(ctx context.Context, leaseName string, first bool, readFile func(string) ([]byte, error)) error {
 	requestPath := filepath.Join(d.clientStateDir, "switch-request")
 	replyPath := filepath.Join(d.clientStateDir, "switch-reply")
-	request, err := os.ReadFile(requestPath) // #nosec G304 -- private node state, not a CSI request path
+	request, err := readFile(requestPath)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -74,18 +78,18 @@ func (d *Driver) syncClientLease(ctx context.Context, leaseName string, first bo
 	if err == nil && strings.TrimSpace(string(request)) == "" {
 		return errors.New("empty Lustre switch request")
 	}
-	reply, err := os.ReadFile(replyPath) // #nosec G304 -- private node state
+	reply, err := readFile(replyPath)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if len(request) != 0 && string(request) == string(reply) && !first {
 		return nil
 	}
-	namespace, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
+	namespace, err := readFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
 	if err != nil {
 		return err
 	}
-	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	boot, err := readFile("/proc/sys/kernel/random/boot_id")
 	if err != nil {
 		return err
 	}
@@ -100,7 +104,7 @@ func (d *Driver) syncClientLease(ctx context.Context, leaseName string, first bo
 	client := d.kubeClient.CoordinationV1().Leases(strings.TrimSpace(string(namespace)))
 	ok, err := updateClientLease(ctx, client, leaseName, node.Name+"/"+string(node.UID), bootID, strings.TrimSpace(string(request)),
 		func() bool {
-			current, readErr := os.ReadFile(requestPath) // #nosec G304 -- private node state
+			current, readErr := readFile(requestPath)
 			return readErr == nil && string(current) == string(request)
 		})
 	if err != nil || !ok {

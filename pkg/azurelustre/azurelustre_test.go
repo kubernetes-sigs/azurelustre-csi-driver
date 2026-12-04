@@ -341,6 +341,33 @@ func TestNewDriver(t *testing.T) {
 	assert.True(t, d.allowUnadvertisedZones, "allowUnadvertisedZones should be true")
 }
 
+func TestNewDriverRejectsUnsafeClientStartupConfiguration(t *testing.T) {
+	for _, scenario := range []string{"missing version", "missing build suffix", "non-private startup path"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Setenv(clientStartupDirEnv, t.TempDir())
+			t.Setenv("LUSTRE_VERSION", "2.17.0")
+			t.Setenv("CLIENT_SHA_SUFFIX", "target")
+			t.Setenv(DefaultAzureConfigFileEnv, filepath.Join(t.TempDir(), "missing.json"))
+			switch scenario {
+			case "missing version":
+				t.Setenv("LUSTRE_VERSION", "")
+			case "missing build suffix":
+				t.Setenv("CLIENT_SHA_SUFFIX", "")
+			}
+			driver, err := NewDriver(t.Context(), &DriverOptions{
+				NodeID: fakeNodeID, DriverName: fakeDriverName, EnableAzureLustreMockDynProv: true,
+			})
+			require.Error(t, err)
+			require.Nil(t, driver, "incomplete startup configuration must not serve fresh mounts")
+			if scenario == "non-private startup path" {
+				require.ErrorContains(t, err, "private /run/azurelustre-startup volume")
+			} else {
+				require.ErrorContains(t, err, "LUSTRE_VERSION and CLIENT_SHA_SUFFIX")
+			}
+		})
+	}
+}
+
 type azureTestTransportFunc func(*http.Request) (*http.Response, error)
 
 func (f azureTestTransportFunc) Do(req *http.Request) (*http.Response, error) {

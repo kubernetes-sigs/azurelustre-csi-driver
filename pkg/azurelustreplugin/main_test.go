@@ -224,6 +224,11 @@ func (*livenessTestServer) Probe(context.Context, *csi.ProbeRequest) (*csi.Probe
 }
 
 func TestCheckLiveness(t *testing.T) {
+	t.Run("invalid endpoint", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		require.ErrorContains(t, checkLiveness(ctx, "unix://%zz"), "could not connect to CSI endpoint")
+	})
 	for _, scenario := range []string{"initializing", "unresponsive", "missing endpoint"} {
 		t.Run(scenario, func(t *testing.T) {
 			address := "unix://" + filepath.Join(t.TempDir(), "csi.sock")

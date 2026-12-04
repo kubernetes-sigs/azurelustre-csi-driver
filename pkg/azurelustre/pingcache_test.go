@@ -226,6 +226,14 @@ func TestClusterPingCacheEnsureReachable(t *testing.T) {
 			expectedMsg:  "type assertion failed for pingCache value",
 		},
 		{
+			desc: "client startup rejection preserves its retryable status",
+			getter: func(context.Context, string) (any, error) {
+				return nil, status.Error(codes.Unavailable, "Lustre client activation is incomplete")
+			},
+			expectedCode: codes.Unavailable,
+			expectedMsg:  "Lustre client activation is incomplete",
+		},
+		{
 			desc: "cache getter returns error",
 			getter: func(context.Context, string) (any, error) {
 				return nil, errors.New("cache getter failure")

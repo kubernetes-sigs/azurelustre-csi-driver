@@ -73,11 +73,15 @@ func newClientStartup(dir, desired string, compatible []string) (*clientStartup,
 		return nil, err
 	}
 	bootID, podUID := strings.TrimSpace(string(boot)), os.Getenv("POD_UID")
+	return newClientStartupState(dir, desired, compatible, bootID, podUID)
+}
+
+func newClientStartupState(dir, desired string, compatible []string, bootID, podUID string) (*clientStartup, error) {
 	if uuid.Parse(bootID) == nil || uuid.Parse(podUID) == nil || desired == "" {
 		return nil, errors.New("client startup requires boot, Pod and desired-client identities")
 	}
 	s := &clientStartup{
-		dir:           clientStartupDir,
+		dir:           dir,
 		identity:      bootID + " " + podUID + " " + desired,
 		supported:     map[string]bool{desired: true},
 		readFile:      os.ReadFile,

@@ -225,3 +225,31 @@ func TestWaitingUnmountHonorsDeadlineWhileAnotherNodeOperationRuns(t *testing.T)
 		require.Empty(t, mounter.MountPoints)
 	})
 }
+
+func TestClientLockRefusesUnsafePathsAndCancelledOperations(t *testing.T) {
+	for _, scenario := range []string{"missing state directory", "symlink lock", "cancelled operation"} {
+		t.Run(scenario, func(t *testing.T) {
+			dir := t.TempDir()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			switch scenario {
+			case "missing state directory":
+				dir = filepath.Join(dir, "missing")
+			case "symlink lock":
+				target := filepath.Join(t.TempDir(), "other")
+				require.NoError(t, os.WriteFile(target, []byte("unchanged"), 0o600))
+				require.NoError(t, os.Symlink(target, filepath.Join(dir, "lustre-client.lock")))
+			case "cancelled operation":
+				cancel()
+			}
+			called := false
+			err := withClientLock(ctx, dir, true, func() error { called = true; return nil })
+			if scenario == "cancelled operation" {
+				require.Equal(t, codes.Canceled, status.Code(err))
+			} else {
+				require.Equal(t, codes.Unavailable, status.Code(err))
+			}
+			require.False(t, called, "an uncertain lock must not admit a fresh mount")
+		})
+	}
+}
