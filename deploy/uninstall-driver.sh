@@ -110,6 +110,7 @@ delete_manifest "${repo}/csi-azurelustre-node-azurelinux3.yaml"
 delete_manifest "${repo}/csi-azurelustre-driver.yaml"
 delete_manifest "${repo}/rbac-csi-azurelustre-controller.yaml"
 delete_manifest "${repo}/rbac-csi-azurelustre-node.yaml"
+delete_manifest "${repo}/client-upgrade-lease.yaml"
 kubectl delete configmap csi-azurelustre-entrypoint -n "${NAMESPACE}" --ignore-not-found
 
 # Clean up legacy RBAC resources from older installs.

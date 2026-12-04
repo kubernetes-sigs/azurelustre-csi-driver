@@ -40,6 +40,80 @@ Steps 1 through 4 below release driver `vX.Y.Z`. Steps 5 and 6 independently
 publish chart/extension `A.B.C` and select which driver image family it deploys.
 Use `A.B.C` for chart steps and `vX.Y.Z` for driver steps.
 
+### Choose the chart and extension version
+
+The **chart/extension major** is the opt-in boundary for an incompatible
+Lustre client change. Bumping only the CSI Git tag or driver image version
+does not protect users from an automatic extension update.
+
+- **Patch** for backward-compatible fixes, including client security fixes.
+- **Minor** for backward-compatible features. A new client build or a kmod
+  rebuilt for a new Linux kernel does not, by itself, require a major release.
+- **Major** if the new driver or userspace **requires a capability that a
+  still-loaded module does not have**, even if ordinary mounts still work.
+  The driver and the required module must then be upgraded together on each
+  node. A feature can ship as a minor only if the driver can safely run
+  without that capability until the new module is active, preserving all
+  previously supported behavior.
+- A **major** is also required if the new release cannot safely serve existing
+  and new mounts with a supported resident module, or if migration requires
+  stopping workloads or a clean driver install. Do not publish these changes
+  as minor or patch updates, even for an urgent fix or a `0.x` release.
+  Document how to migrate and verify the required module is loaded before
+  resuming affected workloads. Preserve data and the uninstall safeguards.
+
+If the new node driver cannot safely use **or unpublish** mounts created by the
+old driver, bump `mount_state_generation` in the
+[loader](pkg/azurelustreplugin/entrypoint.sh) in the same change. Also bump it
+if a newly required module capability makes the resident stack incompatible.
+Do not bump it for compatible fixes or ordinary client rebuilds. Test a busy
+node with the same module build and the previous generation: the new driver
+must not register or change the mount. Verify that
+the original driver can finish cleanup, then that the new driver starts.
+
+For minor and patch releases, qualify driver and userspace changes against
+the supported modules that can remain loaded across skipped releases, not
+just the previous release's target. This applies even when the release does
+not change the packaged module. Exercise any changed driver operation with
+the old module still loaded. Verify ongoing I/O and a new mount and unmount
+while the old client is busy. Withhold the replacement kernel package but not
+the userspace tools: a compatible node pod must restart and serve a fresh
+mount. Restore the package and verify activation and fresh I/O after the node
+becomes idle. Before promising an in-place rollback, test the previous
+driver and userspace against a module already activated by the new release.
+If compatibility is unknown, do not promote the release as compatible.
+Record qualified exact resident identities in each flavor's
+`node.<flavor>.lustreClient.compatibleModuleVersions` and matching static manifests.
+The desired build is always included; an empty additional list asserts no
+cross-build compatibility. Do not retain obsolete allowlist values with
+`helm --reuse-values`, and do not populate them merely because versions share
+a Lustre base version. Qualify reverse skew separately for rollback.
+
+Run the [upgrade conformance matrix](docs/client-upgrade-design.md#install-paths-and-qualification)
+for the final candidate, including actual AML extension automatic minor/patch
+selection and manual major migration. Mocked metadata checks do not prove
+platform upgrade behavior. SHA-less package resolution is deferred; current
+releases continue to select exact client builds.
+
+For a major migration, verify that an auto-updating instance on the old major
+stays there until the operator explicitly selects the new major. Test that
+opt-in migration before promotion. The chart and manifest installer refuse
+in-place major changes by default. If a release supports a specific crossing,
+implement and test that path in the affected installers rather than disabling
+the check. An immutable Kubernetes field alone does not require a major: if
+a release needs an object replaced, handle that specific transition without
+replacing objects on every upgrade. Qualify the
+[single-node recovery procedure](docs/recover-stranded-mount.md)
+for the old mount layouts and OS flavors you intend to support. Its v0.7.0
+Noble chart and image pins identify the driver that created the mount; do
+not advance them as release defaults.
+
+See the [developer guide](docs/csi-dev.md#driver-and-kernel-client-upgrades)
+for the install-time and node-level checks, and the
+[operator guide](docs/upgrade-csi-driver.md#aks-managed-extension) for how
+users select an AKS extension update policy. Release trains control
+availability; they are not a substitute for choosing the correct major.
+
 ## Branch and documentation model
 
 The `latest` image tag identifies unreleased builds from `development`.
@@ -313,8 +387,9 @@ The extension chart may be published only after every required driver flavor is
 available in MCR. In `Avere-laaso-clients`, open a reviewed PR that updates
 `pipelines/extension/ev2_extension_version_rollout.yml`:
 
-- Select a new, unused chart version `A.B.C`. This is also the AKS extension
-  version; it is not derived from driver version `vX.Y.Z`.
+- Select a new, unused chart version `A.B.C` using the
+  [client compatibility rule](#choose-the-chart-and-extension-version).
+  This is also the AKS extension version; it is not derived from `vX.Y.Z`.
 - Set `chartGitRef` to the full commit SHA referenced by the stable `vX.Y.Z`
   tag. Do not use a branch or moving tag.
 - Set the `driverImageVersion` default to `vX.Y.Z`.

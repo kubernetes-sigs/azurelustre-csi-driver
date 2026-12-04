@@ -44,14 +44,15 @@ const (
 
 // clusterPingChecker reports whether a Lustre MGS is reachable from this node.
 type clusterPingChecker interface {
-	EnsureReachable(mgsIPAddress string) error
+	EnsureReachable(ctx context.Context, mgsIPAddress string) error
 }
 
 // clusterPingCache wraps azcache.TimedCache to give callers a typed EnsureReachable instead of the
 // untyped getter, cache-read-type argument, and context plumbing.
 type clusterPingCache struct {
-	cache         azcache.Resource
-	commandRunner util.CommandRunnerInterface
+	cache          azcache.Resource
+	commandRunner  util.CommandRunnerInterface
+	clientStateDir string
 	// dial and acceptorPortPath are fields only so tests can substitute a fake dialer and a sysfs
 	// fixture without real network or node access.
 	dial             func(ctx context.Context, network, address string) (net.Conn, error)
@@ -89,7 +90,7 @@ func (c *clusterPingCache) acceptorPort() string {
 // "unreachable" instead of surfacing to callers as an internal cache error.
 func (c *clusterPingCache) probe(ctx context.Context, mgsIPAddress string) (any, error) {
 	dialAddr := net.JoinHostPort(mgsIPAddress, c.acceptorPort())
-	conn, err := c.dial(ctx, "tcp", dialAddr)
+	conn, err := c.dial(context.WithoutCancel(ctx), "tcp", dialAddr)
 	if err != nil {
 		klog.Warningf("LNet reachability gate: dial to %s failed: %v", dialAddr, err)
 		return false, nil
@@ -100,18 +101,26 @@ func (c *clusterPingCache) probe(ctx context.Context, mgsIPAddress string) (any,
 	}
 
 	pingAddr := mgsIPAddress + "@tcp"
-	if output, err := c.commandRunner.RunWithTimeout(ctx, lnetctlPingTimeout, "lnetctl", "ping", pingAddr); err != nil {
-		klog.Warningf("lnetctl ping to %s failed with error: %v, output: %s", pingAddr, err, output)
-		return false, nil
-	}
-	return true, nil
+	reachable := false
+	err = withClientLock(ctx, c.clientStateDir, true, func() error {
+		// Once started, finish the shared probe under its own timeout. A
+		// cancelled mount must not cache a false negative for other volumes.
+		output, pingErr := c.commandRunner.RunWithTimeout(context.WithoutCancel(ctx), lnetctlPingTimeout, "lnetctl", "ping", pingAddr)
+		reachable = pingErr == nil
+		if pingErr != nil {
+			klog.Warningf("lnetctl ping to %s failed with error: %v, output: %s", pingAddr, pingErr, output)
+		}
+		return nil
+	})
+	return reachable, err
 }
 
-// EnsureReachable uses a background context, not the caller's: the cached result is shared by every
-// volume on this MGS, so one request's cancellation must not poison the shared probe.
-func (c *clusterPingCache) EnsureReachable(mgsIPAddress string) error {
-	cacheData, err := c.cache.Get(context.Background(), mgsIPAddress, azcache.CacheReadTypeDefault)
+func (c *clusterPingCache) EnsureReachable(ctx context.Context, mgsIPAddress string) error {
+	cacheData, err := c.cache.Get(ctx, mgsIPAddress, azcache.CacheReadTypeDefault)
 	if err != nil {
+		if _, ok := status.FromError(err); ok {
+			return err
+		}
 		return status.Errorf(codes.Internal, "error getting pingCache value for MGS IP %q: %v", mgsIPAddress, err)
 	}
 

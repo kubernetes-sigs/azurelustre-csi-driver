@@ -35,7 +35,7 @@ RUN if [ -n "$UBUNTU_BUILD_MIRROR" ]; then \
   apt-get update && \
   apt-get upgrade -y && \
   DEBIAN_FRONTEND=noninteractive apt-get install -y \
-    gpg curl ca-certificates iproute2 kmod && \
+    gpg curl ca-certificates iproute2 kmod util-linux && \
   apt-get autoremove -y && \
   apt-get clean -y && \
   rm -rf \

@@ -52,6 +52,7 @@ export PATH="${HELM_DIR}:${YQ_DIR}:${PATH}"
 # are derived from the Makefile's canonical flavor list (`make print-all-flavors`)
 # so adding a new flavor in the Makefile automatically extends this check.
 declare -A CHARTS_FOR_DEPLOY_FILE=(
+["deploy/client-upgrade-lease.yaml"]="templates/client-upgrade-lease.yaml"
 ["deploy/csi-azurelustre-controller.yaml"]="templates/controller-deployment.yaml"
 ["deploy/csi-azurelustre-driver.yaml"]="templates/csidriver.yaml"
 ["deploy/rbac-csi-azurelustre-controller.yaml"]="templates/controller-serviceaccount.yaml templates/controller-clusterrole.yaml templates/controller-clusterrolebinding.yaml"
@@ -655,6 +656,65 @@ check_helm_lint() {
   return 0
 }
 
+check_major_migration() {
+  local chart="${DIFF_TEMP_DIR}/migration-chart" output from to expected
+  cp -R "./charts/$1/azurelustre-csi-driver" "${chart}" || return 1
+  # The release pipeline sets the chart version independently of appVersion.
+  yq -i '.version = "1.0.0-rc.1" | .appVersion = "v0.7.0"' "${chart}/Chart.yaml" || return 1
+  local render=(helm template migration "${chart}" --kube-version "${KUBE_VERSION}")
+  "${render[@]}" >/dev/null || return 1
+  if output=$("${render[@]}" --is-upgrade 2>&1) || [[ "${output}" != *"no cluster access"* ]]; then
+    echo "Expected an offline upgrade to report the unavailable lookup: ${output}" >&2
+    return 1
+  fi
+  # Helm adds the ownership annotations when it installs the rendered Deployment.
+  local controller="${DIFF_TEMP_DIR}/installed-controller.yaml" override
+  "${render[@]}" --show-only templates/controller-deployment.yaml --set-string csidriver.name=existing.csi.test |
+    yq eval '.metadata.annotations."meta.helm.sh/release-name" = .metadata.labels."app.kubernetes.io/instance" |
+      .metadata.annotations."meta.helm.sh/release-namespace" = .metadata.namespace | {"installedController": .}' - >"${controller}" || return 1
+  cat >"${chart}/templates/migration-test.yaml" <<'EOF'
+{{- include "azurelustre.checkCSIDriverRepair" (dict "root" . "controller" .Values.installedController) -}}
+EOF
+  local repair=("${render[@]}" --values "${controller}" --set-string csidriver.name=existing.csi.test)
+  "${repair[@]}" >/dev/null || return 1
+  while IFS='|' read -r override expected; do
+    if output=$("${repair[@]}" --set-string "${override}" 2>&1) || [[ "${output}" != *"${expected}"* ]]; then
+      echo "Expected CSIDriver repair with ${override} to stop with '${expected}': ${output}" >&2
+      return 1
+    fi
+  done <<'EOF'
+installedController.metadata.labels.helm\.sh/chart=azurelustre-csi-driver-0.7.0|clean driver migration
+installedController.metadata.annotations.meta\.helm\.sh/release-name=other|not owned by Helm release
+csidriver.name=another.csi.test|Keep csidriver.name unchanged
+EOF
+  # Exercise the decision on the exact metadata shape returned by Helm lookup,
+  # without connecting the verifier to a cluster.
+  cat >"${chart}/templates/migration-test.yaml" <<'EOF'
+{{- $installed := dict "metadata" (dict "labels" (dict "helm.sh/chart" .Values.previousChart "app.kubernetes.io/version" "v9.0.0")) -}}
+{{- include "azurelustre.checkReleaseMajor" (dict "chart" .Chart "installed" $installed) -}}
+EOF
+  while read -r from to expected; do
+    yq -i ".version = \"${to}\"" "${chart}/Chart.yaml" || return 1
+    if output=$("${render[@]}" --set-string "previousChart=${from}" 2>&1); then
+      [[ "${expected}" == allow ]] && continue
+    elif [[ "${expected}" != allow && "${output}" == *"${expected}"* ]]; then
+      continue
+    fi
+    echo "Unexpected chart decision for ${from} -> ${to} (expected ${expected}): ${output}" >&2
+    return 1
+  done <<'EOF'
+azurelustre-csi-driver-0.7.0 1.0.0-rc.1 clean driver migration
+azurelustre-csi-driver-1.0.0-alpha.1 1.4.0 allow
+azurelustre-csi-driver-1.0.0 1.0.1 allow
+azurelustre-csi-driver-1.8.5_build.3 3.0.0 migration instructions for that release pair
+azurelustre-csi-driver-2.0.1 1.9.9 migration instructions for that release pair
+unrecognized 1.0.0 Cannot identify the installed chart
+azurelustre-csi-driver-0.0.0 0.0.0 allow
+azurelustre-csi-driver-1.0.0 0.0.0 migration instructions for that release pair
+EOF
+  echo "Chart major migration guard passed"
+}
+
 check_deploy_version_labels() {
   # Verify that app.kubernetes.io/version labels in deploy yamls match DRIVER_VERSION
   echo "== Checking deploy yaml version label consistency =="
@@ -721,6 +781,35 @@ check_service_account_names() {
   fi
 
   echo "ServiceAccount names render correctly (fixed, not overridable)"
+}
+
+check_client_upgrade_lease_names() {
+  local version=$1 release expected names flavor
+  local -a flavors templates=(--show-only templates/client-upgrade-lease.yaml)
+  read -r -a flavors <<<"${ALL_FLAVORS}"
+  for flavor in "${flavors[@]}"; do
+    templates+=(--show-only "templates/node-daemonset-${flavor}.yaml")
+  done
+
+  for release in lease-blue lease-green; do
+    expected="${release}-azurelustre-csi-driver-client-upgrade"
+    if ! names=$(helm template "${release}" "./charts/${version}/azurelustre-csi-driver" \
+      --namespace lease-test --kube-version "${KUBE_VERSION}" "${templates[@]}" |
+      yq eval -N '
+        (select(.kind == "Lease" or .kind == "Role" or .kind == "RoleBinding") | .metadata.name),
+        (select(.kind == "Role") | .rules[].resourceNames[]),
+        (select(.kind == "RoleBinding") | .roleRef.name),
+        (select(.kind == "DaemonSet") | .spec.template.spec.containers[] | select(.name == "azurelustre")
+          | .env[] | select(.name == "AZURELUSTRE_CLIENT_UPGRADE_LEASE_NAME") | .value)' -); then
+      echo "ERROR: could not render or inspect the client upgrade Lease for ${release}" >&2
+      return 1
+    fi
+    if [[ $(sort -u <<<"${names}") != "${expected}" || $(wc -l <<<"${names}") -ne $((5 + ${#flavors[@]})) ]]; then
+      printf 'ERROR: expected %s for the Lease, named RBAC and every node driver; got:\n%s\n' "${expected}" "${names}" >&2
+      return 1
+    fi
+  done
+  echo "Client upgrade Lease names and permissions match each Helm release"
 }
 
 check_node_service_account_tokens() {
@@ -791,6 +880,54 @@ check_node_service_account_tokens() {
   done
 
   echo "Node credentials are driver-only in every chart and deploy flavor"
+}
+
+check_cleanup_startup() {
+  local version=$1 flavor manifest checks expected
+  local rendered="${DIFF_TEMP_DIR}/cleanup-startup-chart.yaml"
+  local deployed="${DIFF_TEMP_DIR}/cleanup-startup-deploy.yaml"
+  local -a settings=()
+  for flavor in ${ALL_FLAVORS}; do
+    settings+=(--set-json "node.${flavor}.lustreClient.compatibleModuleVersions=[\"2.17.0_27_gone\",\"2.17.0_26_gtwo\"]")
+  done
+  helm template startup-test "./charts/${version}/azurelustre-csi-driver" \
+    --kube-version "${KUBE_VERSION}" "${settings[@]}" >"${rendered}" || return 1
+  yq eval '.' deploy/csi-azurelustre-node-*.yaml >"${deployed}" || return 1
+  for manifest in "${rendered}" "${deployed}"; do
+    expected=""
+    if [[ "${manifest}" == "${rendered}" ]]; then expected="2.17.0_27_gone 2.17.0_26_gtwo"; fi
+    # shellcheck disable=SC2016 # Dollar-prefixed variables are yq bindings.
+    if ! checks=$(EXPECTED_COMPATIBLE="${expected}" yq eval -N '
+      select(.kind == "DaemonSet") |
+      .spec.template.spec as $pod |
+      ($pod.initContainers[] | select(.name == "lustre-loader")) as $loader |
+      ($pod.containers[] | select(.name == "azurelustre")) as $driver |
+      ($loader.env + $driver.env) as $env |
+      .metadata.name + ": " + ((
+        ($loader.startupProbe.exec.command | join(" ")) == "/app/readinessProbe.sh --cleanup" and
+        ($driver.readinessProbe.exec.command | join(" ")) == "/app/readinessProbe.sh --driver" and
+        ($driver.startupProbe.exec.command | join(" ")) == "/app/azurelustreplugin --liveness-check --endpoint=$(CSI_ENDPOINT)" and
+        ($driver.livenessProbe.exec.command | join(" ")) == "/app/azurelustreplugin --liveness-check --endpoint=$(CSI_ENDPOINT)" and
+        $driver.startupProbe.httpGet == null and
+        $driver.livenessProbe.httpGet == null and
+        $driver.startupProbe.timeoutSeconds == 10 and
+        $driver.livenessProbe.timeoutSeconds == 10 and
+        ([$pod.volumes[] | select(.name == "startup-state-dir" and has("emptyDir") and .hostPath == null)] | length) == 1 and
+        ([$loader.volumeMounts[] | select(.name == "startup-state-dir" and .mountPath == "/run/azurelustre-startup" and .readOnly == true)] | length) == 1 and
+        ([$driver.volumeMounts[] | select(.name == "startup-state-dir" and .mountPath == "/run/azurelustre-startup" and .readOnly != true)] | length) == 1 and
+        ([$env[] | select(.name == "AZURELUSTRE_NODE_STARTUP_DIR" and .value == "/run/azurelustre-startup")] | length) == 2 and
+        ([$env[] | select(.name == "POD_UID" and .valueFrom.fieldRef.fieldPath == "metadata.uid")] | length) == 2 and
+        ([$env[] | select(.name == "AZURELUSTRE_COMPATIBLE_CLIENTS" and .value == strenv(EXPECTED_COMPATIBLE))] | length) == 2
+      ) | tostring)' "${manifest}"); then
+      return 1
+    fi
+    if [[ $(grep -c ': true$' <<<"${checks}") -ne $(wc -w <<<"${ALL_FLAVORS}") ]] ||
+       grep -qv ': true$' <<<"${checks}"; then
+      printf 'ERROR: cleanup startup, private readiness, or compatibility wiring is invalid in %s:\n%s\n' "${manifest}" "${checks}" >&2
+      return 1
+    fi
+  done
+  echo "Cleanup startup and exact compatibility settings match all install paths"
 }
 
 check_chart_source_layout() {
@@ -885,6 +1022,11 @@ else
     failures+=("Node template consistency check (version: ${version})")
   fi
 
+  if ! check_cleanup_startup "${version}"; then
+    issues_found=true
+    failures+=("Cleanup startup wiring (version: ${version})")
+  fi
+
   if ! check_source_version_metadata "${version}"; then
     issues_found=true
     failures+=("Source version metadata check (version: ${version})")
@@ -900,9 +1042,19 @@ else
     failures+=("Driver-only node ServiceAccount credentials check (version: ${version})")
   fi
 
+  if ! check_client_upgrade_lease_names "${version}"; then
+    issues_found=true
+    failures+=("Release-scoped client upgrade Lease check (version: ${version})")
+  fi
+
   if ! check_driver_identity "${version}"; then
     issues_found=true
     failures+=("Driver identity consistency check (version: ${version})")
+  fi
+
+  if ! check_major_migration "${version}"; then
+    issues_found=true
+    failures+=("Chart major migration check (version: ${version})")
   fi
 
   if ! check_conditional_blocks "${version}"; then

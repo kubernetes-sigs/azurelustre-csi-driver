@@ -72,14 +72,7 @@ spec:
           operator: Exists
           effect: NoSchedule
       initContainers:
-        # Native sidecar (restartPolicy: Always): installs the Lustre client
-        # kernel module for the running kernel, loads it into the shared host
-        # kernel, configures LNet, then runs an LNet reconcile loop for the life
-        # of the pod. Its startupProbe gates the driver and registrar containers
-        # so they do not start until LNet is up, leaving the registrar's 30s
-        # connect deadline racing only the driver's utils install; on
-        # termination its SIGTERM handler unloads the modules so nothing is left
-        # behind when the driver is uninstalled.
+        # Gate cleanup only on mount-state ownership, not package/runtime health.
         - name: lustre-loader
           image: mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi:latest-jammy
           imagePullPolicy: Always
@@ -91,6 +84,7 @@ spec:
             exec:
               command:
                 - /app/readinessProbe.sh
+                - --cleanup
             initialDelaySeconds: 10
             timeoutSeconds: 5
             periodSeconds: 5
@@ -106,13 +100,8 @@ spec:
             failureThreshold: 5
             exec:
               command:
-                # Restart the sidecar only when the Lustre kernel module has
-                # vanished (unrecoverable in-process). Transient LNet config
-                # drift is repaired by the reconcile loop and surfaced via the
-                # readinessProbe, so it must not trigger a restart here.
-                - /bin/sh
-                - -c
-                - "test -d /sys/module/lnet"
+                - /app/entrypoint.sh
+                - --loader-live
             initialDelaySeconds: 60
             timeoutSeconds: 10
             periodSeconds: 30
@@ -123,7 +112,21 @@ spec:
               value: "2.15.8"
             - name: CLIENT_SHA_SUFFIX
               value: "39-g2d32b59"
+            - name: AZURELUSTRE_COMPATIBLE_CLIENTS
+              value: ""
+            - name: AZURELUSTRE_NODE_STARTUP_DIR
+              value: /run/azurelustre-startup
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: metadata.uid
           volumeMounts:
+            - mountPath: /run/azurelustre-startup
+              name: startup-state-dir
+              readOnly: true
+            - mountPath: /run/azurelustre-csi
+              name: client-state-dir
             - mountPath: /dev
               name: host-dev
             - mountPath: /etc/host-os-release
@@ -228,36 +231,30 @@ spec:
           #   name: metrics
           #   protocol: TCP
           startupProbe:
-            # Hold off the livenessProbe until the driver is serving: the
-            # liveness-probe sidecar does not bind :29763 until it has connected
-            # to csi.sock, so /healthz is connection-refused for the whole utils
-            # install.
             failureThreshold: 60
-            httpGet:
-              path: /healthz
-              port: healthz
+            exec:
+              command:
+                - /app/azurelustreplugin
+                - --liveness-check
+                - --endpoint=$(CSI_ENDPOINT)
             initialDelaySeconds: 10
             timeoutSeconds: 10
             periodSeconds: 10
           livenessProbe:
             failureThreshold: 5
-            httpGet:
-              path: /healthz
-              port: healthz
+            exec:
+              command:
+                - /app/azurelustreplugin
+                - --liveness-check
+                - --endpoint=$(CSI_ENDPOINT)
             initialDelaySeconds: 60
             timeoutSeconds: 10
             periodSeconds: 30
           readinessProbe:
-            # Gate Ready on the CSI socket existing: the driver installs its
-            # userspace utils and only then execs and opens the socket (~18s on
-            # Azure Linux), so without this the pod reports Ready before it can
-            # serve mounts, letting a rolling upgrade advance past a node whose
-            # driver is not serving yet.
             exec:
               command:
-                - /bin/sh
-                - -c
-                - "test -S /csi/csi.sock"
+                - /app/readinessProbe.sh
+                - --driver
             initialDelaySeconds: 5
             timeoutSeconds: 5
             periodSeconds: 5
@@ -267,10 +264,21 @@ spec:
               value: unix:///csi/csi.sock
             - name: AZURELUSTRE_CSI_ROLE
               value: driver
+            - name: AZURELUSTRE_CLIENT_UPGRADE_LEASE_NAME
+              value: csi-azurelustre-client-upgrade
             - name: LUSTRE_VERSION
               value: "2.15.8"
             - name: CLIENT_SHA_SUFFIX
               value: "39-g2d32b59"
+            - name: AZURELUSTRE_COMPATIBLE_CLIENTS
+              value: ""
+            - name: AZURELUSTRE_NODE_STARTUP_DIR
+              value: /run/azurelustre-startup
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: metadata.uid
             - name: KUBE_NODE_NAME
               valueFrom:
                 fieldRef:
@@ -279,11 +287,15 @@ spec:
           securityContext:
             privileged: true
           volumeMounts:
+            - mountPath: /run/azurelustre-startup
+              name: startup-state-dir
             - mountPath: /var/run/secrets/kubernetes.io/serviceaccount
               name: kube-api-access
               readOnly: true
             - mountPath: /csi
               name: socket-dir
+            - mountPath: /run/azurelustre-csi
+              name: client-state-dir
             - mountPath: /var/lib/kubelet/
               name: mountpoint-dir
               mountPropagation: Bidirectional
@@ -306,6 +318,8 @@ spec:
               cpu: 10m
               memory: 20Mi
       volumes:
+        - name: startup-state-dir
+          emptyDir: {}
         - name: kube-api-access
           projected:
             defaultMode: 0644
@@ -328,6 +342,10 @@ spec:
             path: /var/lib/kubelet/plugins/azurelustre.csi.azure.com
             type: DirectoryOrCreate
           name: socket-dir
+        - hostPath:
+            path: /run/azurelustre-csi
+            type: DirectoryOrCreate
+          name: client-state-dir
         - hostPath:
             path: /var/lib/kubelet/plugins_registry/
             type: Directory

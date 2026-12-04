@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -169,7 +168,9 @@ type Driver struct {
 	// A map storing all volumes with ongoing operations so that additional operations
 	// for that same volume (as defined by VolumeID) return an Aborted error
 	volumeLocks      *volumeLocks
-	kernelModuleLock sync.Mutex
+	kernelModuleLock chan struct{} // One node-wide mount/unmount operation, with cancellable acquisition.
+	clientStateDir   string
+	clientStartup    *clientStartup
 
 	cloud              *azureconfig.Config
 	resourceGroup      string
@@ -194,6 +195,7 @@ func NewDriver(ctx context.Context, options *DriverOptions) (*Driver, error) {
 func newDriver(ctx context.Context, options *DriverOptions, newPingCache func(util.CommandRunnerInterface) (*clusterPingCache, error), azureTransport policy.Transporter) (*Driver, error) {
 	d := Driver{
 		volumeLocks:                  newVolumeLocks(),
+		kernelModuleLock:             make(chan struct{}, 1),
 		enableAzureLustreMockMount:   options.EnableAzureLustreMockMount,
 		enableAzureLustreMockDynProv: options.EnableAzureLustreMockDynProv,
 		allowUnadvertisedZones:       options.AllowUnadvertisedZones,
@@ -207,6 +209,21 @@ func newDriver(ctx context.Context, options *DriverOptions, newPingCache func(ut
 	d.podRole = controllerPod
 	if d.NodeID != "" {
 		d.podRole = nodePod
+		if !d.enableAzureLustreMockMount {
+			d.clientStateDir = "/run/azurelustre-csi"
+			if dir := os.Getenv(clientStartupDirEnv); dir != "" {
+				version, suffix := os.Getenv("LUSTRE_VERSION"), os.Getenv("CLIENT_SHA_SUFFIX")
+				if version == "" || suffix == "" {
+					return nil, errors.New("client startup requires LUSTRE_VERSION and CLIENT_SHA_SUFFIX")
+				}
+				startup, err := newClientStartup(dir, version+"_"+strings.ReplaceAll(suffix, "-", "_"),
+					strings.Fields(os.Getenv("AZURELUSTRE_COMPATIBLE_CLIENTS")))
+				if err != nil {
+					return nil, err
+				}
+				d.clientStartup = startup
+			}
+		}
 	}
 
 	credFile := azureConfigFilePath()
@@ -254,9 +271,12 @@ func newDriver(ctx context.Context, options *DriverOptions, newPingCache func(ut
 		}
 	}
 
-	if d.pingChecker, err = newPingCache(&util.DefaultCommandRunner{}); err != nil {
+	checker, err := newPingCache(&util.DefaultCommandRunner{})
+	if err != nil {
 		return nil, fmt.Errorf("failed to initialize ping cache: %w", err)
 	}
+	checker.clientStateDir = d.clientStateDir
+	d.pingChecker = checker
 
 	return &d, nil
 }
@@ -428,8 +448,18 @@ func (d *Driver) Run(ctx context.Context, endpoint string) error {
 	d.AddVolumeCapabilityAccessModes(volumeCapabilities)
 	d.AddNodeServiceCapabilities(nodeServiceCapabilities)
 
-	d.removeNotReadyTaintIfNeeded()
+	stopStartup := d.startClientStartup(ctx)
+	defer stopStartup()
 
+	if d.clientStateDir != "" && d.kubeClient != nil {
+		workerCtx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			d.runClientLease(workerCtx)
+		}()
+		defer func() { cancel(); <-done }()
+	}
 	return RunGRPCServer(ctx, endpoint, d, d, d)
 }
 

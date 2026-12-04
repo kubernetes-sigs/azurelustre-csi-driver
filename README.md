@@ -46,6 +46,7 @@ mapping.
 ## Set up CSI driver on AKS cluster (only for AKS users)
 
 - [Install CSI driver in AKS cluster](./docs/install-csi-driver.md)
+- [Upgrade the driver on AKS (extension, Helm, or manifests)](./docs/upgrade-csi-driver.md)
 - [Deploy workload with Static Provisioning](./docs/static-provisioning.md)
 - [Deploy workload with Dynamic Provisioning](./docs/dynamic-provisioning.md)
 
@@ -55,6 +56,7 @@ mapping.
 
 - [CSI driver troubleshooting guide](./docs/csi-debug.md)
 - [Common error reference](./docs/errors.md)
+- [Recover a stranded mount on one worker](./docs/recover-stranded-mount.md)
 
 ### Driver Shutdown
 
@@ -69,11 +71,12 @@ Azure. This shutdown behavior does not wait for filesystem provisioning to
 finish or prevent termination while provisioning is in progress. The existing
 pod termination grace period and normal CSI request timeout are unchanged.
 
-**Before uninstalling or deliberately shutting down the driver**, stop workloads
+**Before uninstalling or taking the driver out of service**, stop workloads
 using Lustre volumes, stop new provisioning, and let in-flight volume operations
 finish while the driver is still running. For uninstall, also complete the
-[PVC and PV cleanup](docs/install-csi-driver.md#install-with-helm-recommended) before removing
-the driver.
+[safe teardown procedure](charts/README.md#safe-teardown-procedure) before removing
+the driver. A [compatible rolling upgrade](docs/upgrade-csi-driver.md#what-happens-to-mounts)
+does not require taking workloads offline or deleting volume objects.
 
 The uninstall guard blocks removal while driver-owned PersistentVolumes exist,
 but it cannot detect a `CreateVolume` operation that has not produced a PV. It
