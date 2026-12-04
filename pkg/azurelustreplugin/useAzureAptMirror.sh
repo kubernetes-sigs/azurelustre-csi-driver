@@ -61,7 +61,12 @@ function run_with_timeout() {
     return 1
   fi
   ((limit <= remaining)) || limit="${remaining}"
-  timeout --kill-after=5s "${limit}s" "$@"
+  local -a timeout_options=()
+  if [[ "${AZURELUSTRE_CSI_ROLE:-}" == driver-utils ]]; then
+    # Keep acquisition children inside the Go driver's cancellable process group.
+    timeout_options=(--foreground)
+  fi
+  timeout "${timeout_options[@]}" --kill-after=5s "${limit}s" "$@"
 }
 
 # Probe in preference order, skipping the last host that failed acquisition.

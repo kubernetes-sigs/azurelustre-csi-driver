@@ -70,6 +70,7 @@ spec:
             exec:
               command:
                 - /app/readinessProbe.sh
+                - --cleanup
             initialDelaySeconds: 10
             timeoutSeconds: 5
             periodSeconds: 5
@@ -85,9 +86,8 @@ spec:
             failureThreshold: 5
             exec:
               command:
-                - /bin/sh
-                - -c
-                - "test -d /sys/module/lnet"
+                - /app/entrypoint.sh
+                - --loader-live
             initialDelaySeconds: 60
             timeoutSeconds: 10
             periodSeconds: 30
@@ -98,7 +98,21 @@ spec:
               value: {{ .Values.node.jammy.lustreClient.version | quote }}
             - name: CLIENT_SHA_SUFFIX
               value: {{ .Values.node.jammy.lustreClient.shaSuffix | quote }}
+            - name: AZURELUSTRE_COMPATIBLE_CLIENTS
+              value: {{ join " " .Values.node.jammy.lustreClient.compatibleModuleVersions | quote }}
+            - name: AZURELUSTRE_NODE_STARTUP_DIR
+              value: /run/azurelustre-startup
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: metadata.uid
           volumeMounts:
+            - mountPath: /run/azurelustre-startup
+              name: startup-state-dir
+              readOnly: true
+            - mountPath: /run/azurelustre-csi
+              name: client-state-dir
             - mountPath: {{ .Values.paths.dev }}
               name: host-dev
             - mountPath: /etc/host-os-release
@@ -184,26 +198,29 @@ spec:
               protocol: TCP
           startupProbe:
             failureThreshold: 60
-            httpGet:
-              path: /healthz
-              port: healthz
+            exec:
+              command:
+                - /app/azurelustreplugin
+                - --liveness-check
+                - --endpoint=$(CSI_ENDPOINT)
             initialDelaySeconds: 10
             timeoutSeconds: 10
             periodSeconds: 10
           livenessProbe:
             failureThreshold: 5
-            httpGet:
-              path: /healthz
-              port: healthz
+            exec:
+              command:
+                - /app/azurelustreplugin
+                - --liveness-check
+                - --endpoint=$(CSI_ENDPOINT)
             initialDelaySeconds: 60
             timeoutSeconds: 10
             periodSeconds: 30
           readinessProbe:
             exec:
               command:
-                - /bin/sh
-                - -c
-                - "test -S /csi/csi.sock"
+                - /app/readinessProbe.sh
+                - --driver
             initialDelaySeconds: 5
             timeoutSeconds: 5
             periodSeconds: 5
@@ -213,10 +230,21 @@ spec:
               value: unix:///csi/csi.sock
             - name: AZURELUSTRE_CSI_ROLE
               value: driver
+            - name: AZURELUSTRE_CLIENT_UPGRADE_LEASE_NAME
+              value: {{ include "azurelustre.clientUpgradeLeaseName" . | quote }}
             - name: LUSTRE_VERSION
               value: {{ .Values.node.jammy.lustreClient.version | quote }}
             - name: CLIENT_SHA_SUFFIX
               value: {{ .Values.node.jammy.lustreClient.shaSuffix | quote }}
+            - name: AZURELUSTRE_COMPATIBLE_CLIENTS
+              value: {{ join " " .Values.node.jammy.lustreClient.compatibleModuleVersions | quote }}
+            - name: AZURELUSTRE_NODE_STARTUP_DIR
+              value: /run/azurelustre-startup
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: metadata.uid
             - name: KUBE_NODE_NAME
               valueFrom:
                 fieldRef:
@@ -225,11 +253,15 @@ spec:
           securityContext:
             privileged: true
           volumeMounts:
+            - mountPath: /run/azurelustre-startup
+              name: startup-state-dir
             - mountPath: /var/run/secrets/kubernetes.io/serviceaccount
               name: kube-api-access
               readOnly: true
             - mountPath: /csi
               name: socket-dir
+            - mountPath: /run/azurelustre-csi
+              name: client-state-dir
             - mountPath: {{ .Values.paths.kubelet }}/
               name: mountpoint-dir
               mountPropagation: Bidirectional
@@ -247,6 +279,8 @@ spec:
           resources:
             {{- toYaml .Values.node.jammy.resources | nindent 12 }}
       volumes:
+        - name: startup-state-dir
+          emptyDir: {}
         - name: kube-api-access
           projected:
             defaultMode: 0644
@@ -269,6 +303,10 @@ spec:
             path: {{ .Values.paths.kubelet }}/plugins/{{ .Values.csidriver.name }}
             type: DirectoryOrCreate
           name: socket-dir
+        - hostPath:
+            path: {{ .Values.paths.clientState | quote }}
+            type: DirectoryOrCreate
+          name: client-state-dir
         - hostPath:
             path: {{ .Values.paths.kubelet }}/plugins_registry/
             type: Directory

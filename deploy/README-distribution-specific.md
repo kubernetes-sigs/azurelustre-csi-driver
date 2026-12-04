@@ -49,11 +49,10 @@ Container images follow the pattern:
 - `mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi:v0.7.0-noble`
 - `mcr.microsoft.com/oss/v2/kubernetes-csi/azurelustre-csi:v0.7.0-azurelinux3`
 
-Ubuntu images use `apt-get` to install Lustre client deb packages. The Azure Linux 3 image
-uses `tdnf` to install Lustre client RPM packages. The `lustre-loader` sidecar installs the
-full `amlfs-lustre-client-*` metapackage (kernel modules + userspace tools), while the
-`azurelustre` driver container installs only the userspace tools; both come from the same
-package family so kernel modules and userspace tools stay in sync.
+Ubuntu images install Lustre packages with `apt-get`; Azure Linux 3 uses `tdnf`.
+The image selects the target client build for that OS. The build **running in
+the node's kernel** can be older: on a compatible upgrade, workloads can keep
+using it until the [node becomes idle](../docs/upgrade-csi-driver.md#what-happens-to-mounts).
 
 ## Node pod containers
 
@@ -62,15 +61,11 @@ same per-flavor image is reused across the first two — the behavior is selecte
 at runtime via the `AZURELUSTRE_CSI_ROLE` environment variable:
 
 1. **`lustre-loader`** — a native sidecar (an init container with
-   `restartPolicy: Always`, `AZURELUSTRE_CSI_ROLE=loader`). Installs the full
-   `amlfs-lustre-client-*` metapackage, loads the Lustre kernel modules into the
-   shared host kernel, configures LNet, then runs an LNet-config reconcile loop
-   for the life of the pod. Its `startupProbe` gates the remaining containers
-   until LNet is up, and on termination its `SIGTERM` handler unloads the
-   modules so nothing is left behind on the host. The unload is best effort: the
-   kernel refuses to remove modules that are still in use, so on a node with a
-   mounted Lustre filesystem the modules stay resident and the loader logs a
-   `WARNING:`.
+   `restartPolicy: Always`, `AZURELUSTRE_CSI_ROLE=loader`). Prepares the client
+   packages, manages the node's kernel modules and LNet, and checks that the
+   driver can safely serve the node's mounts before the other containers
+   start. A healthy compatible client can pass this check while the loader
+   retries an unavailable replacement kernel package.
 2. **`azurelustre`** — the CSI driver (`AZURELUSTRE_CSI_ROLE=driver`). Installs
    only the kernel-agnostic userspace tools, then serves the CSI gRPC socket.
 3. **`liveness-probe`** and **`node-driver-registrar`** — the standard
@@ -78,7 +73,8 @@ at runtime via the `AZURELUSTRE_CSI_ROLE` environment variable:
 
 ## Troubleshooting
 
-To check which nodes are running which versions:
+To verify a client fix, [check the loaded build on each expected worker](../docs/csi-debug.md#check-loaded-client-versions).
+To identify **OS flavors**, not Lustre client versions:
 
 ```bash
 kubectl get nodes -o custom-columns=NAME:.metadata.name,OS-SKU:.metadata.labels.'kubernetes\.azure\.com/os-sku-effective'

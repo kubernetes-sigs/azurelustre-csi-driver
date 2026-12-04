@@ -85,6 +85,33 @@ fi
 daemonsetName=$(kubectl get po -n kube-system "${podOnNode}" -o jsonpath='{.metadata.ownerReferences[0].name}')
 print_logs_info "Found daemonset ${daemonsetName} managing pod on ${workloadNodeName}"
 
+print_logs_title "Verify that a busy client with the same module build cannot be claimed by an incompatible driver"
+# Test the deployed startup probe against the real workload's kernel references.
+# Only this exec's private mount namespace sees the scratch generation. Never
+# edit the live stamp, start a second plugin or change anything under /sys.
+kubectl exec -i -n kube-system "${podOnNode}" -c lustre-loader -- \
+    unshare --mount --propagation private -- bash -es <<'CHECK_GENERATION'
+grep -q '^function claim_mount_generation()' /app/entrypoint.sh || {
+    echo "This test requires the matching generation-aware loader image" >&2; exit 1
+}
+source /app/entrypoint.sh
+set +x
+[[ "$(loaded_lustre_version)" == "$(wanted_module_version)" ]]
+refs=$(lustre_module_refcnt)
+[[ "$refs" =~ ^[1-9][0-9]*$ ]]
+/app/readinessProbe.sh
+mount -t tmpfs -o mode=0700 tmpfs "$client_dir"
+foreign=$((mount_state_generation + 1))
+printf '%s\n' "$foreign" >"$client_dir/mount-state-generation"
+if try_client_lock -x claim_mount_generation; then
+    echo "Claimed another generation's active mounts" >&2; exit 1
+fi
+[[ "$(recorded_mount_generation)" == "$foreign" && ! -e "$client_dir/activation-incomplete" ]]
+if /app/readinessProbe.sh; then echo "Incompatible node passed its startup probe" >&2; exit 1; fi
+printf '%s\n' "$mount_state_generation" >"$client_dir/mount-state-generation"
+/app/readinessProbe.sh
+CHECK_GENERATION
+
 # Patch the specific daemonset
 kubectl patch daemonset "${daemonsetName}" -n kube-system -p '{"spec": {"template": {"spec": {"nodeSelector": {"node4faulttest": "false"}}}}}'
 # Wait for the CSI node pod on this node to be terminated

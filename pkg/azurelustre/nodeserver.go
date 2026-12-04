@@ -37,7 +37,7 @@ import (
 
 // NodePublishVolume mount the volume from staging to target path
 func (d *Driver) NodePublishVolume(
-	_ context.Context,
+	ctx context.Context,
 	req *csi.NodePublishVolumeRequest,
 ) (*csi.NodePublishVolumeResponse, error) {
 	if err := d.requireNodeMountServices(); err != nil {
@@ -95,9 +95,8 @@ func (d *Driver) NodePublishVolume(
 		mc.ObserveOperationWithResult(isOperationSucceeded)
 	}()
 
-	if err := d.cleanupInternalMountIfPresent(target); err != nil {
-		return nil, status.Errorf(codes.Unavailable,
-			"temporary mount cleanup incomplete for %q: %v", target, err)
+	if err := d.cleanupInternalMountIfPresent(ctx, target); err != nil {
+		return nil, temporaryCleanupError(target, err)
 	}
 
 	// Check whether the target is already mounted before doing anything that requires
@@ -105,7 +104,7 @@ func (d *Driver) NodePublishVolume(
 	// already-published target has to return OK even if the cluster is briefly
 	// unreachable, so this fast path runs ahead of the ping check and the sub-dir setup
 	// (which itself mounts the MGS).
-	mnt, err := d.ensureMountPoint(target)
+	mnt, err := d.ensureMountPoint(ctx, target)
 	if err != nil {
 		return nil, mountPreparationError(target, mnt, err)
 	}
@@ -118,10 +117,13 @@ func (d *Driver) NodePublishVolume(
 		isOperationSucceeded = true
 		return &csi.NodePublishVolumeResponse{}, nil
 	}
+	if err := d.checkClientStartup(); err != nil {
+		return nil, err
+	}
 
 	if !d.enableAzureLustreMockMount {
 		klog.V(2).Infof("NodePublishVolume: ensuring MGS IP address %s responds to ping before attempting mount", vol.mgsIPAddress)
-		if err := d.pingChecker.EnsureReachable(vol.mgsIPAddress); err != nil {
+		if err := d.pingChecker.EnsureReachable(ctx, vol.mgsIPAddress); err != nil {
 			return nil, err
 		}
 		klog.V(2).Infof("NodePublishVolume: ping to MGS IP address %s successful", vol.mgsIPAddress)
@@ -149,7 +151,7 @@ func (d *Driver) NodePublishVolume(
 				interpolatedSubDir,
 			)
 
-			if err = d.createSubDir(vol, target, interpolatedSubDir, mountOptions); err != nil {
+			if err = d.createSubDir(ctx, vol, target, interpolatedSubDir, mountOptions); err != nil {
 				return nil, err
 			}
 		}
@@ -178,9 +180,9 @@ func (d *Driver) NodePublishVolume(
 		return &csi.NodePublishVolumeResponse{}, nil
 	}
 
-	err = mountVolumeAtPath(d, source, target, mountOptions)
+	err = d.mountVolumeAtPath(ctx, source, target, mountOptions)
 	if err != nil {
-		return nil, failedMountError(source, target, err)
+		return nil, err
 	}
 
 	klog.V(2).Infof(
@@ -264,18 +266,13 @@ func getVolume(volumeID string, context map[string]string) (*lustreVolume, error
 	return vol, nil
 }
 
-func mountVolumeAtPath(d *Driver, source, target string, mountOptions []string) error {
-	d.kernelModuleLock.Lock()
-	defer d.kernelModuleLock.Unlock()
-	err := d.mounter.MountSensitiveWithoutSystemdWithMountFlags(
-		source,
-		target,
-		"lustre",
-		mountOptions,
-		nil,
-		[]string{"--no-mtab"},
-	)
-	return err
+func (d *Driver) mountVolumeAtPath(ctx context.Context, source, target string, mountOptions []string) error {
+	return d.withMountLock(ctx, true, func() error {
+		if err := d.mounter.MountSensitiveWithoutSystemdWithMountFlags(source, target, "lustre", mountOptions, nil, []string{"--no-mtab"}); err != nil {
+			return failedMountError(source, target, err)
+		}
+		return nil
+	})
 }
 
 func failedMountError(source, target string, mountErr error) error {
@@ -289,7 +286,7 @@ func failedMountError(source, target string, mountErr error) error {
 
 // NodeUnpublishVolume unmount the volume from the target path
 func (d *Driver) NodeUnpublishVolume(
-	_ context.Context,
+	ctx context.Context,
 	req *csi.NodeUnpublishVolumeRequest,
 ) (*csi.NodeUnpublishVolumeResponse, error) {
 	if err := d.requireNodeMountServices(); err != nil {
@@ -331,14 +328,11 @@ func (d *Driver) NodeUnpublishVolume(
 
 	klog.V(2).Infof("NodeUnpublishVolume: unmounting volume %s on %s",
 		volumeID, targetPath)
-	err := unmountVolumeAtPath(d, targetPath)
-	if err != nil {
-		return nil, status.Errorf(codes.Internal,
-			"failed to unmount target %q: %v", targetPath, err)
+	if err := d.unmountVolumeAtPath(ctx, targetPath); err != nil {
+		return nil, err
 	}
-	if err := d.cleanupInternalMountIfPresent(targetPath); err != nil {
-		return nil, status.Errorf(codes.Unavailable,
-			"temporary mount cleanup incomplete for %q: %v", targetPath, err)
+	if err := d.cleanupInternalMountIfPresent(ctx, targetPath); err != nil {
+		return nil, temporaryCleanupError(targetPath, err)
 	}
 	klog.V(2).Infof(
 		"NodeUnpublishVolume: unmount volume %s on %s successfully",
@@ -366,11 +360,8 @@ func validateNodePath(path string) error {
 	return nil
 }
 
-func unmountVolumeAtPath(d *Driver, targetPath string) error {
+func (d *Driver) unmountVolumeAtPath(ctx context.Context, targetPath string) error {
 	shouldUnmountBadPath := false
-
-	d.kernelModuleLock.Lock()
-	defer d.kernelModuleLock.Unlock()
 
 	parent := filepath.Dir(targetPath)
 	klog.V(2).Infof("Listing dir: %s", parent)
@@ -390,22 +381,25 @@ func unmountVolumeAtPath(d *Driver, targetPath string) error {
 		}
 	}
 
-	if shouldUnmountBadPath {
-		// In these cases, if we only ran mount.CleanupMountWithForce,
-		// it would have issues trying to stat the directory before
-		// cleanup, so we need to explicitly unmount the path, with
-		// force if necessary. Then the directory can be cleaned up
-		// by the mount.CleanupMountWithForce call.
-		klog.V(4).Infof("unmounting bad mount: %s)", targetPath)
-		forceUnmounter := *d.forceMounter
-		if err := forceUnmounter.UnmountWithForce(targetPath, 30*time.Second); err != nil {
-			klog.Warningf("couldn't unmount %s: %q", targetPath, err)
+	return d.withMountLock(ctx, false, func() error {
+		if shouldUnmountBadPath {
+			// In these cases, if we only ran mount.CleanupMountWithForce,
+			// it would have issues trying to stat the directory before
+			// cleanup, so we need to explicitly unmount the path, with
+			// force if necessary. Then the directory can be cleaned up
+			// by the mount.CleanupMountWithForce call.
+			klog.V(4).Infof("unmounting bad mount: %s)", targetPath)
+			forceUnmounter := *d.forceMounter
+			if err := forceUnmounter.UnmountWithForce(targetPath, 30*time.Second); err != nil {
+				klog.Warningf("couldn't unmount %s: %q", targetPath, err)
+			}
 		}
-	}
 
-	err = mount.CleanupMountWithForce(targetPath, *d.forceMounter,
-		true /*extensiveMountPointCheck*/, 10*time.Second)
-	return err
+		if err := mount.CleanupMountWithForce(targetPath, *d.forceMounter, true, 10*time.Second); err != nil {
+			return status.Errorf(codes.Internal, "failed to unmount target %q: %v", targetPath, err)
+		}
+		return nil
+	})
 }
 
 // NodeStageVolume is unsupported because of how kubelet checks Lustre mounts.
@@ -528,7 +522,7 @@ func (d *Driver) NodeGetVolumeStats(
 // return <true, nil> if it's already a mounted point
 // otherwise return <false, nil>
 // On error, true means a mount may still exist and cleanup must remain possible.
-func (d *Driver) ensureMountPoint(target string) (bool, error) {
+func (d *Driver) ensureMountPoint(ctx context.Context, target string) (bool, error) {
 	notMnt, err := d.mounter.IsLikelyNotMountPoint(target)
 	if os.IsNotExist(err) {
 		notMnt = true
@@ -552,7 +546,7 @@ func (d *Driver) ensureMountPoint(target string) (bool, error) {
 		// mount link is invalid, now unmount and remount later
 		klog.Warningf("ReadDir %s failed with %v, unmount this directory",
 			target, err)
-		if err := d.mounter.Unmount(target); err != nil {
+		if err := d.withMountLock(ctx, false, func() error { return d.mounter.Unmount(target) }); err != nil {
 			klog.Errorf("Unmount directory %s failed with %v", target, err)
 			return !notMnt, err
 		}
@@ -566,6 +560,9 @@ func (d *Driver) ensureMountPoint(target string) (bool, error) {
 }
 
 func mountPreparationError(target string, mayBeMounted bool, err error) error {
+	if _, ok := status.FromError(err); ok {
+		return err
+	}
 	code := codes.Internal
 	if mayBeMounted {
 		code = codes.Unavailable
@@ -573,23 +570,44 @@ func mountPreparationError(target string, mayBeMounted bool, err error) error {
 	return status.Errorf(code, "Could not mount target %q: %v", target, err)
 }
 
-func (d *Driver) createSubDir(vol *lustreVolume, mountPath, subDirPath string, mountOptions []string) (err error) {
+func (d *Driver) createSubDir(ctx context.Context, vol *lustreVolume, mountPath, subDirPath string, mountOptions []string) (err error) {
 	internalVolumePath, err := getInternalVolumePath(d.workingMountDir, mountPath, subDirPath)
 	if err != nil {
 		return err
 	}
 
-	if err := d.internalMount(vol, mountPath, mountOptions); err != nil {
+	if err := d.internalMount(ctx, vol, mountPath, mountOptions); err != nil {
 		return err
 	}
 
 	defer func() {
-		if cleanupErr := d.internalUnmount(mountPath); cleanupErr != nil {
+		// Once mounted, the private target needs cleanup even if kubelet has
+		// cancelled publish. Finish inline while the volume/target is still locked.
+		cleanupErr := d.internalUnmount(ctx, mountPath)
+		if ctx.Err() != nil && (status.Code(cleanupErr) == codes.Canceled || status.Code(cleanupErr) == codes.DeadlineExceeded) {
+			// Cancellation stopped lock acquisition, not an unmount in progress.
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			cleanupErr = d.internalUnmount(cleanupCtx, mountPath)
+		}
+		if cleanupErr != nil {
+			klog.ErrorS(cleanupErr, "Could not clean up temporary Lustre mount", "target", mountPath)
+			if ctx.Err() != nil {
+				err = status.FromContextError(ctx.Err()).Err()
+				return
+			}
+			if err == nil {
+				err = temporaryCleanupError(mountPath, cleanupErr)
+				return
+			}
 			err = status.Errorf(codes.Unavailable, "temporary mount cleanup incomplete for %q: %v",
 				mountPath, errors.Join(err, cleanupErr))
 		}
 	}()
 
+	if err := ctx.Err(); err != nil {
+		return status.FromContextError(err).Err()
+	}
 	klog.V(2).Infof("Making subdirectory at %q", internalVolumePath)
 
 	return makeSubDirInMountRoot(d.workingMountDir, mountPath, subDirPath)
@@ -674,32 +692,29 @@ func getInternalVolumePath(workingMountDir, mountPath, subDirPath string) (strin
 	return filepath.Join(internalMountPath, subDirPath), nil
 }
 
-func (d *Driver) prepareInternalMount(mountPath string) (string, error) {
+func (d *Driver) prepareInternalMount(ctx context.Context, mountPath string) (string, error) {
 	target, err := getInternalMountPath(d.workingMountDir, mountPath)
 	if err != nil {
 		return "", err
 	}
 
-	mnt, err := d.ensureMountPoint(target)
+	mnt, err := d.ensureMountPoint(ctx, target)
 	if err != nil {
 		return "", mountPreparationError(target, mnt, err)
 	}
 
 	if mnt {
-		err = d.internalUnmount(mountPath)
+		err = d.internalUnmount(ctx, mountPath)
 		if err != nil {
-			return "", status.Errorf(codes.Unavailable,
-				"Could not unmount existing volume at %q: %v",
-				target,
-				err)
+			return "", temporaryCleanupError(target, err)
 		}
 		err = volumehelper.MakeDir(target)
 	}
 	return target, err
 }
 
-func (d *Driver) internalMount(vol *lustreVolume, mountPath string, mountOptions []string) error {
-	target, err := d.prepareInternalMount(mountPath)
+func (d *Driver) internalMount(ctx context.Context, vol *lustreVolume, mountPath string, mountOptions []string) error {
+	target, err := d.prepareInternalMount(ctx, mountPath)
 	if err != nil {
 		return err
 	}
@@ -709,15 +724,10 @@ func (d *Driver) internalMount(vol *lustreVolume, mountPath string, mountOptions
 		vol.id, source, target, mountOptions,
 	)
 
-	err = mountVolumeAtPath(d, source, target, mountOptions)
-	if err != nil {
-		return failedMountError(source, target, err)
-	}
-
-	return nil
+	return d.mountVolumeAtPath(ctx, source, target, mountOptions)
 }
 
-func (d *Driver) cleanupInternalMountIfPresent(mountPath string) error {
+func (d *Driver) cleanupInternalMountIfPresent(ctx context.Context, mountPath string) error {
 	target, err := getInternalMountPath(d.workingMountDir, mountPath)
 	if err != nil {
 		return err
@@ -726,10 +736,17 @@ func (d *Driver) cleanupInternalMountIfPresent(mountPath string) error {
 	if os.IsNotExist(err) || (err == nil && !mounted) {
 		return nil
 	}
-	return d.internalUnmount(mountPath)
+	return d.internalUnmount(ctx, mountPath)
 }
 
-func (d *Driver) internalUnmount(mountPath string) error {
+func temporaryCleanupError(target string, err error) error {
+	if code := status.Code(err); code == codes.Canceled || code == codes.DeadlineExceeded {
+		return err
+	}
+	return status.Errorf(codes.Unavailable, "temporary mount cleanup incomplete for %q: %v", target, err)
+}
+
+func (d *Driver) internalUnmount(ctx context.Context, mountPath string) error {
 	target, err := getInternalMountPath(d.workingMountDir, mountPath)
 	if err != nil {
 		return err
@@ -737,12 +754,12 @@ func (d *Driver) internalUnmount(mountPath string) error {
 
 	klog.V(4).Infof("internally unmounting %v", target)
 
-	err = mount.CleanupMountWithForce(target, *d.forceMounter, true, 10*time.Second)
-	if err != nil {
-		err = status.Errorf(codes.Internal, "failed to unmount staging target %q: %v", target, err)
-	}
-
-	return err
+	return d.withMountLock(ctx, false, func() error {
+		if err := mount.CleanupMountWithForce(target, *d.forceMounter, true, 10*time.Second); err != nil {
+			return status.Errorf(codes.Internal, "failed to unmount staging target %q: %v", target, err)
+		}
+		return nil
+	})
 }
 
 // ensureStrictSubpath checks lexical containment; filesystem path resolution

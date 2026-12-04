@@ -41,12 +41,9 @@ func (d *Driver) GetPluginInfo(_ context.Context, _ *csi.GetPluginInfoRequest) (
 	}, nil
 }
 
-// Probe check whether the plugin is running or not.
-// This method does not need to return anything.
-// Currently the spec does not dictate what you should return either.
-// Hence, return an empty response
+// Probe reports whether initialization and the local client are ready.
 func (d *Driver) Probe(_ context.Context, _ *csi.ProbeRequest) (*csi.ProbeResponse, error) {
-	return &csi.ProbeResponse{Ready: &wrapperspb.BoolValue{Value: true}}, nil
+	return &csi.ProbeResponse{Ready: wrapperspb.Bool(d.checkClientStartup() == nil)}, nil
 }
 
 // GetPluginCapabilities returns the capabilities of the plugin

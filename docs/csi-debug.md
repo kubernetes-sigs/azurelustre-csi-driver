@@ -17,14 +17,15 @@ kubectl get pods,deployments,daemonsets -A -l app.kubernetes.io/name=azurelustre
 >
 > | Container | Role | Probes | Look here for |
 > | --------- | ---- | ------ | ------------- |
-> | `lustre-loader` | native sidecar (init container with `restartPolicy: Always`) that loads the Lustre kernel modules + brings up LNet, then runs an LNet reconcile loop for the life of the pod | `startupProbe` + `readinessProbe` = `/app/readinessProbe.sh` (LNet health); `livenessProbe` = `test -d /sys/module/lnet` | kernel modules, LNet/NIDs, metapackage install |
-> | `azurelustre` | CSI driver: installs userspace tools, then serves the gRPC socket | `startupProbe` + `livenessProbe` = `/healthz` (port 29763); `readinessProbe` = `test -S /csi/csi.sock` | userspace utils install, mounts, gRPC/CSI logs |
-> | `liveness-probe` | exposes the driver `/healthz` to the kubelet | — | — |
+> | `lustre-loader` | native sidecar that installs kernel packages, configures LNet and activates idle clients | `startupProbe` = `/app/readinessProbe.sh --cleanup` (mount-state ownership); `readinessProbe` = `/app/readinessProbe.sh` (runtime health); `livenessProbe` = `/app/entrypoint.sh --loader-live` | kernel modules, LNet/NIDs, metapackage install |
+> | `azurelustre` | CSI server with asynchronous userspace setup and cleanup-capable startup | `startupProbe` + `livenessProbe` = `/app/azurelustreplugin --liveness-check --endpoint=$(CSI_ENDPOINT)`; `readinessProbe` = `/app/readinessProbe.sh --driver` | userspace setup, mounts, gRPC/CSI logs |
+> | `liveness-probe` | exposes CSI initialization/readiness through `/healthz` on port 29763; node restart checks use the separate responsiveness command | — | — |
 > | `node-driver-registrar` | registers the driver socket with the kubelet | `startupProbe` + `livenessProbe` = `/healthz` (port 29764; registration socket responds) | kubelet registration |
 >
 > A node pod is `Ready` (`4/4`) only when the `lustre-loader` sidecar reports
-> LNet healthy **and** the `azurelustre` driver passes its socket-file readiness
-> check. Socket existence alone does not verify a successful CSI RPC. LNet and
+> LNet healthy **and** the `azurelustre` driver has fresh, Pod-specific evidence
+> of a qualified loaded client and working userspace. Socket existence alone
+> does not prove runtime readiness. LNet and
 > kernel-module troubleshooting targets `-c lustre-loader`; mount and CSI driver
 > troubleshooting targets `-c azurelustre`.
 
@@ -59,21 +60,22 @@ kubectl describe -n kube-system pod -l app=csi-azurelustre-node
 
 In the `lustre-loader` init container you should see:
 
-- `Startup: exec [/app/readinessProbe.sh]`
+- `Startup: exec [/app/readinessProbe.sh --cleanup]`
 - `Readiness: exec [/app/readinessProbe.sh]`
-- `Liveness: exec [/bin/sh -c test -d /sys/module/lnet]`
+- `Liveness: exec [/app/entrypoint.sh --loader-live]`
 
 and in the `azurelustre` container:
 
-- `Startup: http-get http://:healthz/healthz`
-- `Readiness: exec [/bin/sh -c test -S /csi/csi.sock]`
-- `Liveness: http-get http://:healthz/healthz`
+- `Startup: exec [/app/azurelustreplugin --liveness-check --endpoint=$(CSI_ENDPOINT)]`
+- `Readiness: exec [/app/readinessProbe.sh --driver]`
+- `Liveness: exec [/app/azurelustreplugin --liveness-check --endpoint=$(CSI_ENDPOINT)]`
 
-During initial startup it is normal to see the loader's startup probe fail a few
-times while LNet comes up; once LNet is operational the probes succeed and the
-gated `azurelustre` and `node-driver-registrar` containers start. The driver's
-startup probe may likewise fail with `connection refused` until its CSI socket
-exists, and the registrar's startup probe may fail until its registration socket
+The loader's startup probe releases the driver and registrar once mount-state
+ownership is established. It does not wait for package downloads or LNet.
+An incompatible or unrecorded layout with active mounts remains blocked so an
+incapable driver cannot take over cleanup. The driver's
+startup probe may likewise fail until its CSI endpoint responds, and the
+registrar's startup probe may fail until its registration socket
 responds. The registrar's startup probe holds off liveness checks with a budget of
 about one minute. It does not extend the registrar's 30-second CSI connection
 timeout: if that expires, the registrar exits and Kubernetes restarts it with
@@ -108,12 +110,12 @@ Look for:
 
 - `Loading the LNet.` — modules being loaded on a fresh pod
 - `LNet is loaded skip the load` — modules already resident (e.g. after a sidecar restart)
-- `Running Lustre kernel module version <v> matches the installed client.` — the loaded modules are the version this pod installed
-- `WARNING: the Lustre client upgrade did not take effect on this node` — the resident modules are an older version and could not be replaced; see [Teardown behavior](#teardown-behavior-sigterm-and-termination)
-- `Loader ready; entering LNet reconcile loop` — startup complete
+- `Running Lustre kernel module version <v> matches the target.` — the loaded client version matches the one requested by this pod
+- `WARNING: Lustre update pending` — the loaded and requested builds differ; see [Check loaded client versions](#check-loaded-client-versions).
+- `Activated and verified Lustre client` — the loader finished switching to the reported build
 - `LNet tcp network missing interfaces; reconfiguring.` / `Adding interface: eth0` — the reconcile loop repairing config drift
 - `LNet reconciliation did not complete this cycle` — a reconcile pass failed; the loop retries, but repeated occurrences mean LNet cannot be repaired in place
-- `WARNING: Lustre kernel modules could not be unloaded and remain loaded on this node` — logged by a *terminating* pod; see [Teardown behavior](#teardown-behavior-sigterm-and-termination)
+- `Loader stopping; preserving resident modules` — ordinary termination leaves working modules, and any incomplete-activation marker, for the next loader.
 - `Error: Could not install necessary Lustre packages` followed by `Note: the package manager cannot distinguish…` — the install failed; the note explains why "package not found" is ambiguous
 
 ### Slow Ubuntu package downloads during startup
@@ -161,26 +163,29 @@ package removal or module unloading.
 
 Check both containers' logs for `Selected Ubuntu mirror`, throughput warnings,
 and bounded acquisition errors. A loader reporting `LNet not available or not
-configured` may simply still be installing packages. Kubernetes probes are not
-the acquisition deadline: the loader checks LNet health, and existing host modules
-can satisfy those checks before an installation retry finishes. A failing startup
-probe can restart a container after about ten minutes; increasing that allowance
-alone does not correct a slow mirror. Package installation must still succeed before
-the loader starts LNet or the driver serves its CSI socket.
+configured` may simply still be installing packages. Probes are not the
+acquisition deadline. For a recognized mount layout, the CSI socket serves
+cleanup while setup retries; fresh mounts and Pod readiness remain gated.
+Restore package access rather than restarting healthy Lustre consumers.
 
-### Driver container not Ready (socket not serving)
+### Driver container not Ready
 
 **Symptoms:**
 
 - The `lustre-loader` sidecar is Ready, but the pod still shows less than `4/4`
-- The `azurelustre` container's readiness probe (`test -S /csi/csi.sock`) is failing
+- The `azurelustre` container's readiness probe (`/app/readinessProbe.sh --driver`) is failing
 - The `azurelustre` container's `RESTARTS` count is climbing, or it is in `CrashLoopBackOff`
 
-The driver container installs its userspace Lustre tools and only then opens the
-CSI socket, so it is briefly NotReady on startup (longer on Azure Linux 3, where
-the client install is larger). If the install cannot be completed the container
-exits rather than opening the socket, so the kubelet restarts it and the node is
-never advertised as able to serve mounts it would fail.
+The driver opens its cleanup endpoint before installing userspace tools.
+Installation failures are retried without replacing the socket. Existing-mount
+retries and unmounts still work; fresh mounts return a retryable error.
+Pod readiness requires a fresh observation matching this boot, Pod, target and
+loaded qualified module, plus live LNet checks. CSI `Probe` returns a successful
+response with `ready=false` while initialization or local client readiness is
+pending. Node startup/liveness instead calls `GetPluginInfo` through the
+`--liveness-check` command, with a five-second timeout, so package failures do not
+destroy cleanup access. The sidecar's `/healthz` follows CSI readiness and may
+return HTTP 500 during this interval; it is not the node's restart signal.
 
 `Startup probe failed` events alone do not identify the cause. Liveness checks
 are suppressed until the startup probe succeeds, but the startup probe can
@@ -199,6 +204,12 @@ kubectl logs -n kube-system <pod-name> -c azurelustre --previous --tail=100
 # Check socket-file readiness; this alone does not establish gRPC health
 kubectl exec -n kube-system <pod-name> -c azurelustre -- test -S /csi/csi.sock
 
+# Check CSI responsiveness independently of client readiness
+kubectl exec -n kube-system <pod-name> -c azurelustre -- /app/azurelustreplugin --liveness-check --endpoint=unix:///csi/csi.sock
+
+# Check actual driver runtime readiness
+kubectl exec -n kube-system <pod-name> -c azurelustre -- /app/readinessProbe.sh --driver
+
 # Confirm the userspace tools installed (these come from the driver's utils install)
 kubectl exec -n kube-system <pod-name> -c azurelustre -- sh -c 'command -v mount.lustre lnetctl'
 ```
@@ -211,14 +222,13 @@ the running kernel, check the `lustre-loader` logs.
 
 > [!NOTE]
 > Kernel modules are **not** installed by the driver container — the
-> `lustre-loader` sidecar already loaded them into the shared host kernel. The
+> `lustre-loader` sidecar owns loading them into the shared host kernel. The
 > driver container only installs the kernel-agnostic userspace tools.
 
 ### Driver startup and shutdown failures
 
 This section applies to the `azurelustre` container in both controller and node
-pods. The loader's kernel-module cleanup is a separate
-[teardown step](#teardown-behavior-sigterm-and-termination).
+pods. The loader [preserves resident modules on termination](#teardown-behavior-sigterm-and-termination).
 
 For the running gRPC server, a completed SIGTERM/SIGINT shutdown exits
 successfully. Startup or serving failures and cleanup timeouts exit with an
@@ -266,10 +276,11 @@ has finished; check its resource state before taking further action.
 
 - `kubectl get pod` shows the `lustre-loader` init container with a climbing `RESTARTS` count
 
-The loader's `livenessProbe` (`test -d /sys/module/lnet`) restarts the sidecar
-**only** when the `lnet` kernel module is gone — an unrecoverable in-process
-state. The restart reloads the modules. Transient LNet *config* drift does
-**not** restart the sidecar; the reconcile loop repairs it in place.
+While LNet is loaded, configuration drift affects readiness, not liveness.
+During module replacement LNet can be absent temporarily. Each new replacement
+step observed while the loader holds the exclusive lock resets the liveness
+failure count. Five consecutive checks with neither LNet nor new progress
+restart the loader. An abandoned activation marker alone does not count.
 
 ```sh
 # Why did it restart?
@@ -307,44 +318,86 @@ kubectl exec -n kube-system <pod-name> -c lustre-loader -- lnetctl ping <nid>
 
 ### Teardown behavior (SIGTERM and termination)
 
-On pod deletion the `lustre-loader` sidecar's main loop traps `SIGTERM` and
-unloads the Lustre kernel modules so no stale modules are left on the host
-(important before a node driver upgrade), then exits within a few seconds rather
-than waiting out the full termination grace period. If the modules cannot be
-unloaded -- most often because a filesystem is still mounted -- the loader logs
-a line beginning with `WARNING:` stating that they remain loaded. (The warning is
-visible via cluster log aggregation; a terminating pod's logs are not retained by
-`kubectl` after deletion.)
+Ordinary SIGTERM does not unload modules, even when idle. A replacement loader
+verifies the resident runtime and resumes an interrupted transaction using the
+host-backed marker and Lease handshake. Only an owned activation transaction
+replaces modules after checking references and devices under the exclusive lock.
+Node reboot removes the previous kernel's loaded state; pod replacement does not.
 
-The modules stay resident until something unloads them. There are two ways to
-clear them:
+### Check loaded client versions
 
-1. Reinstall the driver, remove your workloads from the node so the driver can
-   unload the modules cleanly, then upgrade or uninstall again. Wait until the
-   volumes are actually unmounted before restarting the node pod — deleting a
-   workload pod returns before the kubelet has finished unmounting, and the
-   container that performs the unmount is the one you are about to restart.
-   Confirm with `kubectl exec -n kube-system <node-pod> -c azurelustre -- sh -c 'mount | grep -c lustre'`
-   (expect `0`).
-2. Reboot the node.
+After the rollout, compare the build **loaded in each worker's kernel** with
+the target for its OS in the intended release. During rollout, an old pod can
+legitimately report `current` for its *old* target. A successful CSI `Probe`
+response alone does not prove readiness: inspect its `ready` field. Even a ready
+plugin may be using a qualified older module; compare the actual loaded build.
 
-If the modules were left loaded and the driver is later upgraded to a different
-Lustre client version, the new loader cannot replace them. It logs a `WARNING:`
-on start saying the upgrade did not take effect and naming both versions; mounts
-on that node keep using the old client. The same two options above apply.
+This read-only Bash example uses `kubectl` and `jq`. Set the actual driver
+namespace and select the workers expected to serve Lustre. The default selector
+includes all Linux nodes; exclude intentionally unsupported pools when assessing
+coverage. Start with **nodes**, not pods, so a missing plugin is visible.
 
-A pod deleted *during* the loader's initial package install (before the modules
-are loaded) exits with nothing to unload, but termination may take up to the
-termination grace period (default 30s): the shell only runs its exit handler
-once the in-flight `tdnf`/`apt` install command returns. This affects only the
-brief install window and leaves no state behind (no modules are loaded yet).
-
-```sh
-# Confirm a freshly recreated pod reloaded modules (i.e. the previous pod
-# unloaded them on teardown): its loader logs "Loading the LNet." rather than
-# "LNet is loaded skip the load".
-kubectl logs -n kube-system <new-pod-name> -c lustre-loader | grep -E "Loading the LNet|skip the load"
+```bash
+(
+  set -euo pipefail
+  ns='<driver-namespace>'
+  selector='kubernetes.io/os=linux'
+  nodes=$(kubectl get nodes -l "$selector" \
+    -o 'jsonpath={range .items[*]}{.metadata.name}{"\t"}{.status.nodeInfo.kernelVersion}{"\n"}{end}')
+  [[ -n "$nodes" ]] || { echo 'No workers matched; check the context and selector.' >&2; exit 1; }
+  printf 'NODE\tKERNEL\tREADY\tLOADED\tTARGET\tSTATUS\n'
+  while IFS=$'\t' read -r node kernel; do
+    row=$(kubectl get pods -n "$ns" -l app=csi-azurelustre-node \
+      --field-selector "spec.nodeName=$node" -o json |
+      jq -r '[.items[] | select(.metadata.deletionTimestamp == null)] |
+        if length == 1 then .[0] |
+          [.metadata.name, ([.status.conditions[]? | select(.type == "Ready") | .status][0] // "Unknown")] | @tsv
+        else empty end')
+    if [[ -z "$row" ]]; then
+      printf '%s\t%s\t-\t-\t-\tunknown (expected one node pod)\n' "$node" "$kernel"
+      continue
+    fi
+    read -r pod ready <<< "$row"
+    printf '%s\t%s\t%s\t' "$node" "$kernel" "$ready"
+    # Never invoke an older entrypoint that does not recognize the status command.
+    kubectl exec -n "$ns" "$pod" -c lustre-loader -- sh -ec '
+      grep -q "^function report_client_status()" /app/entrypoint.sh
+      exec /app/entrypoint.sh --client-status
+    ' || printf 'unknown\tunknown\tunknown\n'
+  done <<< "$nodes"
+)
 ```
+
+For example, both pods below are ready, but only `worker-a` is running build 28:
+
+```text
+NODE      KERNEL            READY  LOADED              TARGET              STATUS
+worker-a  6.8.0-1073-azure  True   2.17.0_28_gc7c975e  2.17.0_28_gc7c975e  current
+worker-b  6.8.0-1073-azure  True   2.17.0_24_gf517bc4  2.17.0_28_gc7c975e  waiting-for-idle
+```
+
+This example assumes the release qualified build 24 with its driver/userspace;
+the example is not qualification evidence.
+`worker-b` can still serve mounts. See [Read the client status](./upgrade-csi-driver.md#read-the-client-status)
+for when to let it finish naturally and when to take action.
+
+**Switch in progress: a pod requesting a mount may have to wait.** The loader
+starts replacing a running client only after the last mount and local Lustre
+cleanup are finished. Mount and unmount requests wait while it changes the
+modules and LNet. Once those changes are done, unmounts can proceed. New
+mounts get a retryable error until the final health check succeeds; kubelet
+retries them without the user having to recreate the pod.
+
+If the loader's final health check fails or exceeds 10 seconds,
+it leaves the marker in place and tries again on its next pass. If new mounts
+keep retrying, check the loader logs for a package, module load or LNet error
+and restore package/runtime health. The loader attempts a verified previous kmod
+only if it was staged before the switch; that temporary archive may be absent
+after pod replacement. Do not remove the marker by hand.
+
+If a workload has stopped but its old publish target is still mounted and
+no compatible node driver is available to clean it up, see
+[Recover a stranded mount on one node](./recover-stranded-mount.md).
 
 ### Watch probe events in real time
 
@@ -446,18 +499,9 @@ kubectl get events -n kube-system --field-selector involvedObject.kind=DaemonSet
 
 2. **If upgrading from driver version < v0.4.0:**
 
-   For a manifest installation, use the [in-place upgrade
-   procedure](./install-csi-driver.md#install-with-kubectl), not uninstall/reinstall.
-   Stop workloads and wait for unmounts as described in the [upgrade
-   precautions](../charts/README.md#upgrade), but keep existing PVCs and PVs.
-   For a Helm installation, use `helm upgrade` instead of the script below.
-
-   ```sh
-   # From a checkout of the intended driver version; preserves PVCs and PVs
-   ./deploy/install-driver.sh local
-   ```
-
-   Versions prior to v0.4.0 used a single DaemonSet without OS-specific targeting, which conflicts with the new distribution-specific architecture.
+   Older installations used one DaemonSet rather than one per OS. Check
+   [both the installed and target releases](./upgrade-csi-driver.md#choose-the-release)
+   before changing the installation; a 0.x to 1.x transition is not an in-place update.
 
 3. **For unsupported OS versions:**
 
@@ -538,18 +582,9 @@ kubectl describe pod -n kube-system <duplicate-pod-name> | grep -A10 "Node-Selec
 
 4. **If upgrading from driver version < v0.4.0:**
 
-   For a manifest installation, use the [in-place upgrade
-   procedure](./install-csi-driver.md#install-with-kubectl), not uninstall/reinstall.
-   Stop workloads and wait for unmounts as described in the [upgrade
-   precautions](../charts/README.md#upgrade), but keep existing PVCs and PVs.
-   For a Helm installation, use `helm upgrade` instead of the script below.
-
-   ```sh
-   # From a checkout of the intended driver version; preserves PVCs and PVs
-   ./deploy/install-driver.sh local
-   ```
-
-   Versions prior to v0.4.0 used a single DaemonSet without OS-specific targeting, which can result in multiple pods on the same node when upgrading.
+   Check whether the original single DaemonSet still exists alongside the
+   OS-specific sets. Do not install another copy of the driver to resolve
+   overlap; follow the [migration guidance for the release pair](./upgrade-csi-driver.md#choose-the-release).
 
 5. **Prevent future occurrences:**
 
@@ -632,108 +667,23 @@ kubectl debug node/<node-name> -it --image=mcr.microsoft.com/cbl-mariner/busybox
 
 ### Inconsistent Driver Versions Across Nodes
 
-**Symptoms:**
+First distinguish **driver images** from **loaded kernel clients**. Old and
+new driver pods can coexist on different workers during a rolling update.
+The default budget is 10% unavailable **per OS-specific DaemonSet**. Check
+the rollout and the image selected for each node in the installation namespace:
 
-- Different CSI driver versions running on different nodes
-- Inconsistent behavior across the cluster
-- Some volumes mount successfully while others fail with different errors
-- Version mismatch warnings in logs
-
-**Check driver versions:**
-
-```sh
-# Check image versions across all CSI driver pods
-kubectl get pods -n kube-system -l app=csi-azurelustre-node -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.nodeName}{"\t"}{.spec.containers[?(@.name=="azurelustre")].image}{"\n"}{end}' | column -t
-
-# Check DaemonSet specifications
-kubectl get ds -n kube-system csi-azurelustre-node-jammy -o jsonpath='{.spec.template.spec.containers[?(@.name=="azurelustre")].image}'
-kubectl get ds -n kube-system csi-azurelustre-node-noble -o jsonpath='{.spec.template.spec.containers[?(@.name=="azurelustre")].image}'
-kubectl get ds -n kube-system csi-azurelustre-node-azurelinux3 -o jsonpath='{.spec.template.spec.containers[?(@.name=="azurelustre")].image}'
+```bash
+kubectl rollout status daemonset -n '<driver-namespace>' -l app=csi-azurelustre-node --timeout=10m
+kubectl get pods -n '<driver-namespace>' -l app=csi-azurelustre-node \
+  -o 'custom-columns=NODE:.spec.nodeName,POD:.metadata.name,IMAGE:.spec.containers[?(@.name=="azurelustre")].image'
 ```
 
-**Possible Causes:**
-
-- DaemonSet update in progress (rolling update)
-- Different image tags configured for jammy, noble, or azurelinux3 DaemonSets
-- Failed DaemonSet updates leaving some pods on old versions
-- Manual pod restarts using different images
-
-**Debugging Steps:**
-
-```sh
-# Check DaemonSet rollout status
-kubectl rollout status ds/csi-azurelustre-node-jammy -n kube-system
-kubectl rollout status ds/csi-azurelustre-node-noble -n kube-system
-kubectl rollout status ds/csi-azurelustre-node-azurelinux3 -n kube-system
-
-# Check for stuck rollouts
-kubectl get ds -n kube-system -l app=csi-azurelustre-node -o wide
-
-# Review DaemonSet update history
-kubectl rollout history ds/csi-azurelustre-node-jammy -n kube-system
-kubectl rollout history ds/csi-azurelustre-node-noble -n kube-system
-kubectl rollout history ds/csi-azurelustre-node-azurelinux3 -n kube-system
-
-# Check pod ages to identify old pods
-kubectl get pods -n kube-system -l app=csi-azurelustre-node -o custom-columns='NAME:.metadata.name,AGE:.metadata.creationTimestamp,IMAGE:.spec.containers[?(@.name=="azurelustre")].image'
-```
-
-**Resolution:**
-
-1. **Complete ongoing rollout:**
-
-   ```sh
-   # Wait for rollout to complete
-   kubectl rollout status ds/csi-azurelustre-node-jammy -n kube-system --timeout=10m
-   kubectl rollout status ds/csi-azurelustre-node-noble -n kube-system --timeout=10m
-   kubectl rollout status ds/csi-azurelustre-node-azurelinux3 -n kube-system --timeout=10m
-   ```
-
-2. **Force pod recreation if stuck:**
-
-   ```sh
-   # Delete stuck pods to trigger recreation with new image
-   kubectl delete pod -n kube-system <stuck-pod-name>
-   ```
-
-3. **Align image versions:**
-
-   Ensure all three DaemonSets use the same base version (only differing by OS suffix):
-   - Jammy: `v0.7.0-jammy`
-   - Noble: `v0.7.0-noble`
-   - Azure Linux 3: `v0.7.0-azurelinux3`
-
-   All three should share the same version number (`v0.7.0` in this example).
-
-4. **If upgrading from driver version < v0.4.0:**
-
-   For a manifest installation, use the [in-place upgrade
-   procedure](./install-csi-driver.md#install-with-kubectl), not uninstall/reinstall.
-   Stop workloads and wait for unmounts as described in the [upgrade
-   precautions](../charts/README.md#upgrade), but keep existing PVCs and PVs.
-   For a Helm installation, use `helm upgrade` instead of the script below.
-
-   ```sh
-   # From a checkout of the intended driver version; preserves PVCs and PVs
-   ./deploy/install-driver.sh local
-   ```
-
-   Versions prior to v0.4.0 used a single DaemonSet which can cause version inconsistencies when mixing with the new OS-specific DaemonSets.
-
-5. **Verify update strategy:**
-
-   ```sh
-   # Check maxUnavailable setting
-   kubectl get ds -n kube-system csi-azurelustre-node-jammy -o jsonpath='{.spec.updateStrategy}'
-   ```
-
-   Should be:
-
-   ```yaml
-   rollingUpdate:
-     maxUnavailable: 10%
-   type: RollingUpdate
-   ```
+If a DaemonSet does not converge, inspect the affected pod's events and
+`lustre-loader` logs before restarting anything. If all pods have the intended
+OS-specific images but a client build still differs, use the
+[loaded-client check](#check-loaded-client-versions). A busy node keeping an
+older compatible client is expected; recreating its CSI pod does not release
+an application's mount.
 
 ---
 
@@ -1232,6 +1182,9 @@ Expected log output should show taint removal activity when the driver becomes r
 
 ## Get Azure Lustre Driver Version
 
+This reports the **CSI binary**, not the Lustre client serving mounts. To
+verify a client update, use [Check loaded client versions](#check-loaded-client-versions).
+
 ```sh
 kubectl exec -it csi-azurelustre-node-9ds7f -n kube-system -c azurelustre -- /bin/bash -c "./azurelustreplugin --version"
 ```
@@ -1259,22 +1212,11 @@ chmod +x ./azurelustre_log.sh
 
 ---
 
-## Quickly Update Driver Deployment
+## Update the driver deployment
 
-**Update controller deployment:**
-
-```sh
-kubectl edit deployment csi-azurelustre-controller -n kube-system
-```
-
-**Update DaemonSet deployment:**
-
-```sh
-# Node DaemonSets are per-OS-flavor; edit the one for the affected node OS
-kubectl edit ds csi-azurelustre-node-jammy -n kube-system
-kubectl edit ds csi-azurelustre-node-noble -n kube-system
-kubectl edit ds csi-azurelustre-node-azurelinux3 -n kube-system
-```
+Use the [upgrade procedure for the existing installation](./upgrade-csi-driver.md).
+Editing an individual Deployment or DaemonSet does not update its owning
+release and can leave the driver image, kernel client target, and chart out of sync.
 
 ### Verification Commands
 
@@ -1363,16 +1305,10 @@ az amlfs check-amlfs-subnet  --sku AMLFS-Durable-Premium-40 --storage-capacity 4
 
 5. **Repair the Driver Installation**
 
-   Do not uninstall merely to restart the driver; use an appropriate rollout
-   restart or in-place upgrade to preserve existing PVCs and PVs. Follow the
-   [upgrade precautions](../charts/README.md#upgrade), including stopping consumers
-   and waiting for unmounts before replacing node plugins. For Helm, use
-   `helm upgrade`. For a manifest installation, use the installer from a checkout
-   of the intended driver version:
-
-   ```bash
-   ./deploy/install-driver.sh local
-   ```
+   Do not uninstall merely to restart the driver. If a version change is needed,
+   [choose the upgrade path](./upgrade-csi-driver.md#choose-the-release) for
+   both releases and use the existing installation method. Keep workloads
+   and PVCs/PVs in place for a compatible update.
 
    If the goal really is driver removal rather than repair, follow the
    [safe teardown procedure](../charts/README.md#safe-teardown-procedure) instead.

@@ -109,6 +109,20 @@ echo "Result: ${result}"
 if [[ "${result}" -ne 0 ]]; then
   echo "===== ${driver_container} logs (test failed) =====" >&2
   kubectl logs "${pod}" -c "${driver_container}" >&2 || true
+else
+  # Mock CSI mounts do not exercise the loader. Check its tools in the
+  # finished driver image, not the tester, before any client packages exist.
+  kubectl exec -i "${pod}" -c "${driver_container}" -- bash -e -s <<'CHECK_TOOLS'
+mountpoint -q /csi
+lock=$(mktemp)
+trap 'rm -f -- "$lock"' EXIT
+exec 9>>"$lock"
+flock -xn -E 75 9
+rc=0; flock -sn -E 75 "$lock" true || rc=$?
+test "$rc" = 75
+flock -sn -E 75 9
+timeout -k 1s 2s flock -sn -E 75 "$lock" true
+CHECK_TOOLS
 fi
 
 exit "${result}"

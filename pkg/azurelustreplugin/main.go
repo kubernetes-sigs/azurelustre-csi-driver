@@ -26,6 +26,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/container-storage-interface/spec/lib/go/csi"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/azurelustre-csi-driver/pkg/azurelustre"
 )
@@ -37,6 +40,7 @@ var (
 	driverName                   = flag.String("drivername", azurelustre.DefaultDriverName, "name of the driver")
 	preDeleteCheck               = flag.Bool("pre-delete-check", false, "Check for driver-owned PersistentVolumes and exit")
 	preDeleteCheckTimeout        = flag.Duration("pre-delete-check-timeout", 30*time.Second, "Timeout for the pre-delete PersistentVolume check")
+	livenessCheck                = flag.Bool("liveness-check", false, "Check CSI endpoint responsiveness independently of client readiness and exit")
 	enableAzureLustreMockMount   = flag.Bool("enable-azurelustre-mock-mount", false, "Whether enable mock mount(only for testing)")
 	enableAzureLustreMockDynProv = flag.Bool("enable-azurelustre-mock-dyn-prov", false, "Whether enable mock dynamic provisioning(only for testing)")
 	allowUnadvertisedZones       = flag.Bool("allow-unadvertised-zones", false, "Allow an explicitly specified zone when SKU metadata advertises none")
@@ -62,6 +66,11 @@ func run() error {
 	if *preDeleteCheck {
 		return runPreDeleteCheck(*preDeleteCheckTimeout, *driverName, preDeleteCheckFunc)
 	}
+	if *livenessCheck {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return checkLiveness(ctx, *endpoint)
+	}
 	if *version {
 		info, err := azurelustre.GetVersionYAML(*driverName)
 		if err != nil {
@@ -78,6 +87,18 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return handle(ctx)
+}
+
+func checkLiveness(ctx context.Context, address string) error {
+	connection, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return fmt.Errorf("could not connect to CSI endpoint: %w", err)
+	}
+	_, err = csi.NewIdentityClient(connection).GetPluginInfo(ctx, &csi.GetPluginInfoRequest{}, grpc.WaitForReady(true))
+	if err = errors.Join(err, connection.Close()); err != nil {
+		return fmt.Errorf("CSI liveness check failed: %w", err)
+	}
+	return nil
 }
 
 func runPreDeleteCheck(

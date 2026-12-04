@@ -1,3 +1,14 @@
+{{- $installed := lookup "storage.k8s.io/v1" "CSIDriver" "" .Values.csidriver.name }}
+{{- if $installed }}
+{{- include "azurelustre.checkReleaseMajor" (dict "chart" .Chart "installed" $installed) }}
+{{- else if .Release.IsUpgrade }}
+{{- $name := printf "%s-controller" (include "azurelustre.fullname" .) }}
+{{- $controller := lookup "apps/v1" "Deployment" .Release.Namespace $name }}
+{{- if not $controller }}
+{{- fail (printf "Cannot verify the installed chart: neither CSIDriver %s nor controller Deployment %s/%s was found, or this render has no cluster access. Use --dry-run=server for a connected dry run. For a live upgrade, inspect the existing release before changing it." .Values.csidriver.name .Release.Namespace $name) }}
+{{- end }}
+{{- include "azurelustre.checkCSIDriverRepair" (dict "root" . "controller" $controller) }}
+{{- end }}
 apiVersion: storage.k8s.io/v1
 kind: CSIDriver
 metadata:

@@ -124,6 +124,8 @@ node:
     lustreClient:
       version: 2.15.8
       shaSuffix: 39-g2d32b59
+      # Exact resident module identities qualified with this release's userspace.
+      compatibleModuleVersions: []
   noble:
     affinityOsSkus:
       - Ubuntu2404
@@ -139,6 +141,7 @@ node:
     lustreClient:
       version: 2.17.0
       shaSuffix: 28-gc7c975e
+      compatibleModuleVersions: []
   azurelinux3:
     affinityOsSkus:
       - AzureLinux3
@@ -155,6 +158,7 @@ node:
     lustreClient:
       version: 2.17.0
       shaSuffix: 28-gc7c975e
+      compatibleModuleVersions: []
 
 rbac:
   create: true
@@ -229,6 +233,7 @@ fullnameOverride: ""
 podAnnotations: {}
 podLabels: {}
 paths:
+  clientState: /run/azurelustre-csi
   kubelet: /var/lib/kubelet
   kubernetes: /etc/kubernetes
   dev: /dev

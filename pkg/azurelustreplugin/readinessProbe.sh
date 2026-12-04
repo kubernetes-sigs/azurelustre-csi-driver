@@ -14,19 +14,40 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# readinessProbe.sh - LNet health check for the Azure Lustre loader sidecar.
-# Used as the loader sidecar's startupProbe and readinessProbe: the startupProbe
-# gates the driver and registrar containers on LNet being up, and the
-# readinessProbe feeds pod readiness. It is deliberately NOT the sidecar's
-# livenessProbe -- that is a narrower "is the lnet module still loaded" check,
-# so recoverable LNet config drift (which the reconcile loop repairs in place)
-# cannot trigger a restart.
-# The CSI driver container's own health is covered by the livenessprobe sidecar
-# (gRPC Probe over the socket) and node-driver-registrar, so it needs no script.
+# Cleanup startup checks only mount-state ownership; runtime health must not
+# prevent CSI unmounts. Driver readiness additionally checks its private record.
 
 set -euo pipefail
 
+if [[ "${1:-}" == --driver ]]; then
+    startup_dir="${AZURELUSTRE_NODE_STARTUP_DIR:?Missing private startup directory}"
+    version="${LUSTRE_VERSION:?Missing target version}"
+    sha="${CLIENT_SHA_SUFFIX:?Missing target build}"
+    read -r boot pod wanted observed timestamp extra <"${startup_dir}/driver-ready"
+    [[ -z "${extra}" && "${boot}" == "$(< /proc/sys/kernel/random/boot_id)" &&
+       "${pod}" == "${POD_UID:?Missing Pod UID}" &&
+       "${wanted}" == "${version}_${sha//-/_}" &&
+       "${observed}" == "$(< /sys/module/lustre/version)" && "${timestamp}" =~ ^[0-9]{10}$ ]]
+    age=$(( $(date +%s) - timestamp ))
+    (( age >= 0 && age <= 90 ))
+fi
+
+# The loader calls this probe under its shared lock before clearing the
+# marker. Kubelet probes must not race unloading or autoload a partial stack.
+if [[ "${1:-}" != --locked ]]; then
+    client_dir=/run/azurelustre-csi
+    exec 9>>"${client_dir}/lustre-client.lock"
+    flock -sn 9 || { echo "Loader is changing the Lustre stack"; exit 1; }
+    # A healthy resident module alone must not release the native sidecar's
+    # startup gate while the incoming loader is still waiting for ownership.
+    /app/entrypoint.sh --check-mount-generation
+    if [[ "${1:-}" == --cleanup ]]; then exit 0; fi
+    [[ ! -e "${client_dir}/activation-incomplete" ]] || { echo "Lustre client activation is incomplete"; exit 1; }
+    /app/entrypoint.sh --check-client-compatibility
+fi
+
 # LNet must respond.
+[[ -d /sys/module/lustre ]] || { echo "Lustre client module is not loaded"; exit 1; }
 if ! lnetctl net show >/dev/null 2>&1; then
     echo "LNet not available or not configured"
     exit 1
@@ -56,7 +77,12 @@ fi
 # Bounded below the tightest probe timeoutSeconds (the loader startupProbe's 5s)
 # so a stuck self-ping fails with the message below instead of kubelet killing
 # the exec and reporting only a timeout.
-if ! timeout 3 lnetctl ping "${first_nid}" >/dev/null 2>&1; then
+timeout_options=(--kill-after=1s)
+if [[ "${1:-}" == --runtime ]]; then
+    # Keep the shared-lock holder inside the Go supervisor's process group.
+    timeout_options+=(--foreground)
+fi
+if ! timeout "${timeout_options[@]}" 3 lnetctl ping "${first_nid}" >/dev/null 2>&1; then
     echo "LNet self-ping test failed for NID: ${first_nid}"
     exit 1
 fi

@@ -81,6 +81,7 @@ func NewFakeDriver(t *testing.T) *Driver {
 	driver, err := NewDriver(t.Context(), &driverOptions)
 	require.NoError(t, err)
 	driver.Version = vendorVersion
+	driver.clientStateDir = t.TempDir()
 	driver.cloud = &azureconfig.Config{}
 	driver.cloud.SubscriptionID = "defaultFakeSubID"
 	driver.location = driverDefaultLocation
@@ -144,7 +145,7 @@ type fakePingChecker struct {
 	onCheck func(string)
 }
 
-func (f *fakePingChecker) EnsureReachable(address string) error {
+func (f *fakePingChecker) EnsureReachable(_ context.Context, address string) error {
 	if f.onCheck != nil {
 		f.onCheck(address)
 	}
