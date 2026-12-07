@@ -41,45 +41,20 @@ The chart uses the unreleased `latest` image by default.
 
 ## Upgrade
 
-An in-place upgrade preserves existing PVCs and PVs and does not run the
-pre-delete hook. Do not remove volume objects merely to upgrade the driver.
-For manifest installations, follow the [upgrade-in-place
-instructions](../docs/install-csi-driver.md#install-with-kubectl) instead of
-uninstall/reinstall.
+If you installed this chart directly with Helm, follow the
+[direct Helm upgrade procedure](../docs/upgrade-csi-driver.md#direct-helm-installation).
+For a supported in-place update, keep the existing release name, namespace,
+CSI driver identity, PVCs and PVs. A **0.x to 1.x** transition is different:
+plan a [clean migration](../docs/upgrade-csi-driver.md#migrate-from-0x-to-1x).
 
-Keep `csidriver.name` equal to the existing driver/PV identity during an upgrade.
-The chart now supplies it to the controller and nodes as well as Kubernetes
-objects and the uninstall guard. If an older installation used explicit
-`--drivername` arguments, align the chart setting with that existing identity;
-matching arguments remain valid, but conflicting arguments fail rendering.
-See [Driver Identity](../docs/driver-parameters.md#driver-identity). Changing
-the name is not a volume-preserving migration.
+### AKS extension update modes
 
-> [!IMPORTANT]
-> **Stop every workload using Lustre on the affected nodes before upgrading.** An
-> upgrade restarts the node pods. If the release changes the Lustre client
-> version, the new kernel modules can only load once the old ones are unloaded,
-> and the kernel refuses to unload them while any Lustre filesystem is mounted.
-> Drain or scale down every pod holding a Lustre volume first, and **wait until
-> the volumes are actually unmounted before upgrading** -- deleting a pod returns
-> before the kubelet has finished unmounting its volumes, and an upgrade started
-> in that window hits a mount that is still going away.
-
-    CHART_VERSION=0.7.0
-    helm upgrade azurelustre --wait \
-      oci://mcr.microsoft.com/microsoft.azuremanagedlustre/azurelustre-csi-driver \
-      --namespace kube-system \
-      --version "${CHART_VERSION}"
-
-Or from local chart:
-
-    helm upgrade azurelustre ./charts/latest/azurelustre-csi-driver --namespace kube-system
-
-If Lustre volumes are still mounted when the new node pods start and the release
-changes the client version, the upgrade does not take effect on those nodes: the
-old client stays resident, mounts keep using the old version, and the
-`lustre-loader` container logs a `WARNING` naming both versions. Stop the
-workloads and restart the node pods to complete the upgrade.
+If AKS installed the chart as `microsoft.azuremanagedlustre`, manage the
+**extension instance** through Azure, not Helm. See [AKS-managed extension
+updates](../docs/upgrade-csi-driver.md#aks-managed-extension) to check the
+installed version, choose automatic patches or minor updates, or pin a release.
+Neither an extension update nor a successful `helm upgrade --wait` proves that
+a busy worker has [activated the new Lustre client](../docs/upgrade-csi-driver.md#verify-an-upgrade).
 
 ## Uninstall
 
@@ -89,6 +64,10 @@ The pre-delete guard is enabled by default. It blocks uninstall while any PV's
 `spec.csi.driver` matches `csidriver.name`, cluster-wide and in any PV phase,
 including static and retained volumes. It cannot detect a `CreateVolume`
 operation before its PV exists. It fails closed if the check cannot run.
+
+Uninstall leaves the node's client lock, mount-state generation and any
+unfinished-upgrade marker in place. They contain no volume data. With the default host path
+(`/run/azurelustre-csi`), the next node reboot clears them; no cleanup hook is needed.
 
 These Bash examples require `kubectl` and Helm 3.7+. Confirm the context and use
 the installed release's namespace and driver name:
@@ -141,9 +120,9 @@ For an in-place upgrade that preserves PVCs/PVs, use [Upgrade](#upgrade) instead
        helm uninstall "${RELEASE}" -n "${NAMESPACE}" --wait --timeout 6m
 
    Keep the timeout longer than the hook Job deadline (default five minutes).
-   For a manifest installation, run `./deploy/uninstall-driver.sh` from the
-   matching checkout; it targets the default driver in `kube-system`, not the
-   variables above. For an [Azure-managed extension](#azure-managed-extensions),
+   For a manifest installation, run `NAMESPACE='<existing-namespace>' ./deploy/uninstall-driver.sh`
+   from the matching checkout. The script targets the default CSI driver identity.
+   For an [Azure-managed extension](#azure-managed-extensions),
    use the extension deletion path instead.
 
 5. **Verify removal.** For direct Helm:
@@ -297,6 +276,7 @@ driver image family when it packages a chart:
 | `IsWorkloadIdentityEnabled` | Enable controller workload identity | `Disabled` |
 | `IdentityClientId` | Workload identity client ID (required when enabled) | `""` |
 | `IdentityTenantId` | Optional cross-tenant workload identity tenant ID | `""` |
+| `paths.clientState` | Host runtime directory shared by the loader and driver; keep it separate from the CSI socket and unchanged across upgrades | `/run/azurelustre-csi` |
 | `paths.kubelet` | Host kubelet path | `/var/lib/kubelet` |
 | `paths.kubernetes` | Host Kubernetes config path | `/etc/kubernetes` |
 | `paths.dev` | Host /dev path | `/dev` |

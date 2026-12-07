@@ -81,6 +81,7 @@ func NewFakeDriver(t *testing.T) *Driver {
 	driver, err := NewDriver(t.Context(), &driverOptions)
 	require.NoError(t, err)
 	driver.Version = vendorVersion
+	driver.clientStateDir = t.TempDir()
 	driver.cloud = &azureconfig.Config{}
 	driver.cloud.SubscriptionID = "defaultFakeSubID"
 	driver.location = driverDefaultLocation
@@ -144,7 +145,7 @@ type fakePingChecker struct {
 	onCheck func(string)
 }
 
-func (f *fakePingChecker) EnsureReachable(address string) error {
+func (f *fakePingChecker) EnsureReachable(_ context.Context, address string) error {
 	if f.onCheck != nil {
 		f.onCheck(address)
 	}
@@ -338,6 +339,33 @@ func TestNewDriver(t *testing.T) {
 	assert.False(t, d.enableAzureLustreMockMount, "enableAzureLustreMockMount should be false")
 	assert.True(t, d.removeNotReadyTaint, "removeNotReadyTaint should be true")
 	assert.True(t, d.allowUnadvertisedZones, "allowUnadvertisedZones should be true")
+}
+
+func TestNewDriverRejectsUnsafeClientStartupConfiguration(t *testing.T) {
+	for _, scenario := range []string{"missing version", "missing build suffix", "non-private startup path"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Setenv(clientStartupDirEnv, t.TempDir())
+			t.Setenv("LUSTRE_VERSION", "2.17.0")
+			t.Setenv("CLIENT_SHA_SUFFIX", "target")
+			t.Setenv(DefaultAzureConfigFileEnv, filepath.Join(t.TempDir(), "missing.json"))
+			switch scenario {
+			case "missing version":
+				t.Setenv("LUSTRE_VERSION", "")
+			case "missing build suffix":
+				t.Setenv("CLIENT_SHA_SUFFIX", "")
+			}
+			driver, err := NewDriver(t.Context(), &DriverOptions{
+				NodeID: fakeNodeID, DriverName: fakeDriverName, EnableAzureLustreMockDynProv: true,
+			})
+			require.Error(t, err)
+			require.Nil(t, driver, "incomplete startup configuration must not serve fresh mounts")
+			if scenario == "non-private startup path" {
+				require.ErrorContains(t, err, "private /run/azurelustre-startup volume")
+			} else {
+				require.ErrorContains(t, err, "LUSTRE_VERSION and CLIENT_SHA_SUFFIX")
+			}
+		})
+	}
 }
 
 type azureTestTransportFunc func(*http.Request) (*http.Response, error)

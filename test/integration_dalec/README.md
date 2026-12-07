@@ -33,6 +33,11 @@ through an `emptyDir` volume mounted at `/csi`:
   `csc` client plus a shell. It runs `run_integration_test.sh`, which waits for
   the driver's socket and drives the full volume lifecycle.
 
+After the mock CSI calls succeed, the harness runs `mountpoint`, `flock`
+and `timeout` in the finished **driver** container. An image without working
+loader tools must fail even when the mock mounts pass. This does not load a
+kernel module or replace a driver on a node.
+
 Because `csc` lives in its own container, the **same harness works for every
 distro variant** -- including the distroless Azure Linux 3 image, which has no
 package manager or Go toolchain. The `csc` image is never shipped.

@@ -23,15 +23,30 @@ CONFIGMAP_NAME="csi-azurelustre-entrypoint"
 # apply time and the namespace is created if it does not already exist.
 NAMESPACE="${NAMESPACE:-kube-system}"
 
-# Apply a manifest, rewriting its `namespace: kube-system` references to the
-# configured NAMESPACE. Handles both local file paths and remote URLs.
-function apply_manifest {
+function read_manifest {
   local src="$1"
   if [[ "${src}" == http* ]]; then
     curl -fsSL "${src}"
   else
     cat "${src}"
-  fi | sed "s/namespace: kube-system/namespace: ${NAMESPACE}/g" | kubectl apply -f -
+  fi
+}
+
+# Apply a manifest, rewriting its `namespace: kube-system` references to the
+# configured NAMESPACE. Handles both local file paths and remote URLs.
+function apply_manifest {
+  read_manifest "$1" | sed "s/namespace: kube-system/namespace: ${NAMESPACE}/g" | kubectl apply -f -
+}
+
+function release_major {
+  if [[ "$1" == latest ]]; then
+    echo development
+  elif [[ "$1" =~ ^v?(0|[1-9][0-9]*)\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]]; then
+    echo "${BASH_REMATCH[1]}"
+  else
+    echo "Cannot identify the manifest release (${1:-no version label}). Use the matching release installer; see docs/upgrade-csi-driver.md." >&2
+    return 1
+  fi
 }
 
 function usage {
@@ -113,8 +128,9 @@ echo "Target namespace: ${NAMESPACE}"
 # CSIDriver is cluster-scoped and has no install namespace. Check workloads too,
 # including node-only/partial installs and older releases without standard labels.
 # Do not suppress discovery errors: an unreadable cluster is not an empty cluster.
-existing_driver="$(kubectl get csidrivers.storage.k8s.io azurelustre.csi.azure.com \
-  --ignore-not-found -o name)"
+installed=$(kubectl get csidrivers.storage.k8s.io azurelustre.csi.azure.com --ignore-not-found \
+  -o 'jsonpath={.metadata.name}{"|"}{.metadata.labels.app\.kubernetes\.io/version}{"|"}{.metadata.labels.helm\.sh/chart}{.metadata.annotations.meta\.helm\.sh/release-name}')
+IFS='|' read -r existing_driver installed_version helm_owner <<<"${installed}"
 existing_ns=""
 for selector in \
   "app.kubernetes.io/name=azurelustre-csi-driver" \
@@ -133,10 +149,36 @@ if [[ -n "${other_ns}" ]]; then
   echo "multiple namespaces are not supported (cluster-scoped CSIDriver/RBAC are shared)." >&2
   exit 1
 fi
-if [[ -n "${existing_driver}" && -z "${existing_ns}" ]]; then
+if [[ -n "${helm_owner}" ]]; then
+  echo "This driver is chart-managed. Upgrade the existing Helm release or AKS extension instead of applying static manifests." >&2
+  exit 1
+elif [[ -n "${existing_driver}" && -z "${existing_ns}" ]]; then
   echo "Error: CSIDriver azurelustre.csi.azure.com exists, but its install namespace cannot be determined." >&2
   echo "Inspect the existing install and remove any leftovers with uninstall-driver.sh before installing." >&2
   exit 1
+fi
+
+# Check the selected payload, not the installer checkout or the name of a
+# branch/URL. Reuse these exact bytes when applying the cluster-scoped object.
+driver_manifest=$(read_manifest "${repo}/csi-azurelustre-driver.yaml")
+version_label='jsonpath={.metadata.labels.app\.kubernetes\.io/version}'
+target_version=$(kubectl create --dry-run=client --validate=false -f - -o "${version_label}" <<<"${driver_manifest}")
+target_major=$(release_major "${target_version}")
+existing_workloads="${existing_ns}"
+if [[ -z "${existing_workloads}" ]]; then
+  # A named workload without labels or pods is not a fresh installation.
+  existing_workloads=$(kubectl get deployment.apps/csi-azurelustre-controller \
+    daemonset.apps/csi-azurelustre-node{,-jammy,-noble,-azurelinux3} -n "${NAMESPACE}" --ignore-not-found -o name)
+fi
+if [[ -n "${existing_workloads}" ]]; then
+  installed_major=$(release_major "${installed_version}")
+  if [[ "${installed_major}" != "${target_major}" ]]; then
+    echo "Cannot change Azure Lustre CSI from ${installed_version} to ${target_version} in place. Keep the existing driver running and follow the migration instructions for that release pair in docs/upgrade-csi-driver.md." >&2
+    if [[ "${installed_major}/${target_major}" == 0/1 ]]; then
+      echo "0.x to 1.x requires a clean driver migration. Let the old driver finish unmounting first." >&2
+    fi
+    exit 1
+  fi
 fi
 
 # Ensure the target namespace exists (kube-system always does; a custom
@@ -164,26 +206,10 @@ else
   fi
 fi
 
-# Clean up objects that an in-place upgrade would otherwise leave broken:
-#   - the controller Deployment: its spec.selector gained labels in the chart
-#     restructure, and selectors are immutable, so `kubectl apply` over an
-#     existing controller fails ("field is immutable"). Delete and recreate it.
-#   - the old monolithic node DaemonSet (now per-flavor csi-azurelustre-node-<flavor>)
-#   - the un-prefixed RBAC role/binding (now fullname-prefixed csi-azurelustre-*)
-kubectl delete -n "${NAMESPACE}" deployment csi-azurelustre-controller --ignore-not-found
-kubectl delete -n "${NAMESPACE}" daemonset csi-azurelustre-node --ignore-not-found
-kubectl delete clusterrolebinding azurelustre-csi-provisioner-binding --ignore-not-found
-kubectl delete clusterrole azurelustre-external-provisioner-role --ignore-not-found
-# Remove legacy secret RBAC (renamed without the -secret suffix after v0.4.0) so
-# in-place upgrades revoke the unused secrets grants instead of leaving them behind.
-kubectl delete clusterrole csi-azurelustre-controller-secret-role --ignore-not-found
-kubectl delete clusterrolebinding csi-azurelustre-controller-secret-binding --ignore-not-found
-kubectl delete clusterrole csi-azurelustre-node-secret-role --ignore-not-found
-kubectl delete clusterrolebinding csi-azurelustre-node-secret-binding --ignore-not-found
-
 apply_manifest "${repo}/rbac-csi-azurelustre-controller.yaml"
 apply_manifest "${repo}/rbac-csi-azurelustre-node.yaml"
-apply_manifest "${repo}/csi-azurelustre-driver.yaml"
+apply_manifest "${repo}/client-upgrade-lease.yaml"
+kubectl apply -f - <<<"${driver_manifest}"
 apply_manifest "${repo}/csi-azurelustre-controller.yaml"
 apply_manifest "${repo}/pdb-csi-azurelustre-controller.yaml"
 apply_manifest "${repo}/csi-azurelustre-node-jammy.yaml"

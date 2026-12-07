@@ -29,6 +29,7 @@ RUN tdnf -y update && \
     gawk \
     iproute \
     kmod \
+    util-linux \
     sed \
     grep \
     which && \

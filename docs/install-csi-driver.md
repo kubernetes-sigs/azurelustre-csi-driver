@@ -1,6 +1,7 @@
 # Install Azure Lustre CSI driver on a kubernetes cluster
 
-This document explains how to install Azure Lustre CSI driver on a kubernetes cluster.
+Use this guide for a new installation. To change the version of an existing
+driver, follow [Upgrade the Azure Lustre CSI driver on AKS](./upgrade-csi-driver.md).
 
 ## Install a released version
 
@@ -22,21 +23,10 @@ helm install azurelustre --wait \
   --version "${CHART_VERSION}"
 ```
 
-To upgrade:
-
-> [!IMPORTANT]
-> **Stop every workload using Lustre on the affected nodes before upgrading.** An
-> upgrade restarts the node pods. If the release changes the Lustre client
-> version, the new kernel modules can only load once the old ones are unloaded,
-> and the kernel refuses to unload them while any Lustre filesystem is mounted.
-
-```shell
-CHART_VERSION=0.7.0
-helm upgrade azurelustre --wait \
-  oci://mcr.microsoft.com/microsoft.azuremanagedlustre/azurelustre-csi-driver \
-  --namespace kube-system \
-  --version "${CHART_VERSION}"
-```
+For an existing release you installed with Helm, use the [direct Helm
+procedure](./upgrade-csi-driver.md#direct-helm-installation). For an
+[AKS-managed extension](./upgrade-csi-driver.md#aks-managed-extension),
+update the Azure extension instance instead; do not upgrade its chart yourself.
 
 Before uninstalling, follow the [safe teardown
 procedure](../charts/README.md#safe-teardown-procedure): stop consumers and
@@ -134,21 +124,9 @@ For the full list of configurable values, version history, and advanced Helm usa
 > - If you use workload identity, the federated credential subject must match the
 >   namespace — see [workload-identity.md](./workload-identity.md).
 
-- Upgrade in place:
-
-    **Stop every workload using Lustre on the affected nodes before upgrading.**
-    The upgrade restarts the node pods. If the release changes the Lustre client
-    version, the new kernel modules can only load once the old ones are
-    unloaded, and the kernel refuses to unload them while any Lustre filesystem
-    is mounted.
-
-    Re-run `install-driver.sh` against the same cluster. The script deletes and
-    recreates the controller Deployment (its `spec.selector` is immutable and
-    changed in the chart restructure) and removes objects that were renamed
-    (the old monolithic node DaemonSet and the un-prefixed RBAC role/binding),
-    so the upgrade does not leave orphans or fail on the immutable selector.
-    Deleting the controller briefly interrupts volume provisioning until the
-    new controller pods become ready.
+- **Upgrade an existing manifest installation:** [Check the release pair](./upgrade-csi-driver.md#choose-the-release),
+  then follow the [manifest upgrade procedure](./upgrade-csi-driver.md#manifest-installation).
+  Do not uninstall to perform a compatible update.
 
   - Uninstall:
 
@@ -255,31 +233,35 @@ Before mounting Azure Lustre filesystems, it is important to verify that the CSI
 
 ### Node pod container architecture
 
-Each `csi-azurelustre-node` pod runs four containers. Kernel-module loading and
-LNet setup are split into a dedicated startup sidecar so the CSI driver socket
-opens quickly: the `node-driver-registrar` no longer waits behind the full
-client install, only behind the driver's much smaller userspace utils install,
-with an HTTP startup probe holding off liveness checks for up to about a minute.
+Each `csi-azurelustre-node` pod runs four containers. The loader gates driver
+registration on a recognized mount-state layout, not on package downloads or
+LNet readiness. The driver serves cleanup while userspace setup retries.
+Fresh mounts require installed userspace and a healthy, qualified resident
+client; a cold node also needs its kernel package.
 The registrar still exits if its initial CSI connection times out after 30 seconds;
 Kubernetes then restarts it with backoff.
 
 | Container | Kind | Responsibility | Health checks |
 | --------- | ---- | -------------- | ------------- |
-| `lustre-loader` | native sidecar (init container with `restartPolicy: Always`) | Installs the full Lustre client metapackage, loads the kernel modules into the shared host kernel, configures LNet, then runs an LNet-config reconcile loop for the life of the pod. | `startupProbe` + `readinessProbe`: `/app/readinessProbe.sh` (full LNet health — NIDs, self-ping, interfaces). `livenessProbe`: `test -d /sys/module/lnet` (restart only if the kernel module disappears). |
-| `azurelustre` | driver | Installs the userspace Lustre tools, then serves the CSI gRPC API. | `startupProbe`: `/healthz` HTTP on port 29763 (holds off the liveness check while the utils install runs). `readinessProbe`: `test -S /csi/csi.sock` (driver socket is serving). `livenessProbe`: `/healthz` HTTP on port 29763. |
-| `liveness-probe` | sidecar | Exposes the driver's `/healthz` endpoint to the kubelet. | — |
+| `lustre-loader` | native sidecar (init container with `restartPolicy: Always`) | Installs packages, manages modules/LNet, and activates a prepared update when idle. | `startupProbe`: `/app/readinessProbe.sh --cleanup` checks mount-state ownership. `readinessProbe`: `/app/readinessProbe.sh` checks compatible runtime health. `livenessProbe`: `/app/entrypoint.sh --loader-live`. |
+| `azurelustre` | driver | Serves CSI cleanup immediately for a recognized layout; installs userspace asynchronously before admitting fresh mounts. | `startupProbe` + `livenessProbe`: `/app/azurelustreplugin --liveness-check --endpoint=$(CSI_ENDPOINT)` checks responsiveness independently of client readiness. `readinessProbe`: `/app/readinessProbe.sh --driver` checks fresh, Pod-specific runtime evidence and live health. |
+| `liveness-probe` | sidecar | Exposes CSI initialization/readiness through `/healthz` on port 29763; node restart checks use the separate responsiveness command. | — |
 | `node-driver-registrar` | sidecar | Registers the driver socket with the kubelet. | `startupProbe` + `livenessProbe`: `/healthz` HTTP on port 29764 (registration socket responds; not confirmation of completed kubelet registration). |
+
+The loader and driver share node-local state so that replacing a pod does not
+interrupt a working mount. See [driver and kernel client upgrades](./csi-dev.md#driver-and-kernel-client-upgrades)
+for how they coordinate a module switch.
 
 The pod's overall `Ready` condition is the AND of every container's readiness,
 including the `lustre-loader` sidecar (a native sidecar's `readinessProbe`
 contributes to pod readiness). So **a node pod reports `Ready` only when LNet is
-healthy *and* the driver socket is serving** — this is the signal to wait on
+healthy *and* the driver has verified its userspace/runtime** — this is the signal to wait on
 before mounting Lustre volumes.
 
 > [!NOTE]
 > The `lustre-loader` sidecar runs first and its `startupProbe` gates the
-> `azurelustre` and `node-driver-registrar` containers from starting until LNet
-> is up. On Azure Linux 3 the Lustre client install is larger than on Ubuntu, so
+> `azurelustre` and `node-driver-registrar` containers from starting until the
+> driver can interpret the existing mount state. On Azure Linux 3 the Lustre client install is larger than on Ubuntu, so
 > a fresh node pod takes longer to reach `Ready` — this is expected, not a
 > failure. Wait on the pod `Ready` condition (e.g. `kubectl wait
 > --for=condition=ready`) rather than a fixed timeout or the raw container count.
@@ -377,8 +359,9 @@ Because the node plugin is split into a `lustre-loader` startup sidecar and an `
 
 | `AZURELUSTRE_CSI_ROLE` | Container | The custom script must |
 | --- | --- | --- |
-| `loader` | `lustre-loader` sidecar | Install the full Lustre client (kmod + kernel + utils), load the kernel modules into the shared host kernel, configure LNet, then keep running for the life of the pod (e.g. an LNet reconcile loop). It must **not** exec the CSI driver binary. |
-| `driver` | `azurelustre` | Install only the userspace Lustre utils, then `exec "$@"` to launch the CSI driver binary passed by `start.sh`. |
+| `loader` | `lustre-loader` sidecar | Claim mount-state ownership under the lock before modifying the stack. Preserve the idle checks, marker, Lease handshake and verification; never unload merely on termination. Do not forge a generation stamp or exec the CSI binary. |
+| `driver` | `azurelustre` | With `AZURELUSTRE_NODE_STARTUP_DIR`, immediately `exec "$@"`; let the CSI server own asynchronous setup. Do not install packages before cleanup can start. |
+| `driver-utils` | child of `azurelustre` | Install only the userspace Lustre utilities, then return success/failure. The server invokes `start.sh` in this role with no CSI binary arguments and retries failures. |
 | `controller` | controller deployment | Just `exec "$@"` — no kernel-module work. (The controller does not mount the ConfigMap, so an override never reaches it; the built-in entrypoint handles this role.) |
 
 ### Installing with a Custom Entrypoint
@@ -433,8 +416,8 @@ kubectl rollout restart daemonset -l app=csi-azurelustre-node -n kube-system
 - The custom entrypoint replaces the **entire** built-in entrypoint, including Lustre client installation logic, and is used by **both** the `lustre-loader` sidecar and the `azurelustre` driver container. Your custom script is responsible for all per-role setup (see the role table under [How It Works](#how-it-works)) — including loading the kernel modules and bringing up LNet in the `loader` role — and, in the `driver` role, for launching the CSI driver binary.
 - A good starting point for a custom entrypoint is the built-in script at `pkg/azurelustreplugin/entrypoint.sh`, which already dispatches on `AZURELUSTRE_CSI_ROLE`. Copy and adapt it rather than writing a single-flow script, so that both the `loader` and `driver` roles are handled.
 - On Ubuntu the mirror helper is part of the image at `/app/useAzureAptMirror.sh`; do not copy it into the ConfigMap. With no arguments, the helper configures APT sources only; the caller must run APT in that case.
-- The `lustre-loader` sidecar's readiness is gated by `/app/readinessProbe.sh` (an LNet health check) that the kubelet runs **directly** — it is **not** overridable by the custom entrypoint. A `loader` custom script that does not bring LNet up the way the probe expects will fail the sidecar's `startupProbe`, which keeps the `azurelustre` and `node-driver-registrar` containers from starting and the node pod from ever reaching `Ready`.
-- **Migration note:** earlier driver versions selected behavior with `AZURELUSTRE_CSI_INSTALL_LUSTRE_CLIENT` (`yes`/`no`); this has been replaced by `AZURELUSTRE_CSI_ROLE` (`loader`/`driver`/`controller`). A custom entrypoint carried over from before the sidecar split must be updated to read `AZURELUSTRE_CSI_ROLE` and implement the `loader` and `driver` roles separately.
+- Kubelet runs the stock readiness script directly. The cleanup startup probe checks mount-state ownership; runtime readiness also checks compatibility, activation state and LNet. A custom entrypoint cannot bypass these checks or substitute a fabricated readiness record.
+- **Migration note:** update custom scripts for the role table above, including the new `driver-utils` child role. Earlier `AZURELUSTRE_CSI_INSTALL_LUSTRE_CLIENT` scripts and synchronous `driver` installers do not implement cleanup-capable startup.
 - **Security note:** the custom entrypoint is stored in the `csi-azurelustre-entrypoint` ConfigMap in `kube-system` and is executed by a privileged container. Treat this as a code-injection path: tightly restrict RBAC for creating or updating this ConfigMap, and only use custom entrypoints in trusted/admin scenarios.
 - If you edit the ConfigMap directly (e.g., `kubectl edit configmap csi-azurelustre-entrypoint -n kube-system`), you must manually restart the node DaemonSets for changes to take effect: `kubectl rollout restart daemonset csi-azurelustre-node-jammy csi-azurelustre-node-noble csi-azurelustre-node-azurelinux3 -n kube-system`
 - The uninstall script automatically cleans up the ConfigMap if it exists.

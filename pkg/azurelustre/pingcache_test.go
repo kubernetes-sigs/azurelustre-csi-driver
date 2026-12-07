@@ -130,13 +130,13 @@ func TestClusterPingCacheUsesTheNewProbeResultAtTTLExpiry(t *testing.T) {
 				}, false)
 				require.NoError(t, err)
 				checker := &clusterPingCache{cache: cache}
-				assert.Equal(t, testCase.initialCode, status.Code(checker.EnsureReachable("10.0.0.4")))
+				assert.Equal(t, testCase.initialCode, status.Code(checker.EnsureReachable(t.Context(), "10.0.0.4")))
 				reachable = testCase.nextReachable
 				time.Sleep(clusterPingCacheTTL - time.Nanosecond)
-				assert.Equal(t, testCase.initialCode, status.Code(checker.EnsureReachable("10.0.0.4")), "the cached result must remain in use before expiry")
+				assert.Equal(t, testCase.initialCode, status.Code(checker.EnsureReachable(t.Context(), "10.0.0.4")), "the cached result must remain in use before expiry")
 				assert.Equal(t, 1, probes)
 				time.Sleep(time.Nanosecond)
-				assert.Equal(t, testCase.nextCode, status.Code(checker.EnsureReachable("10.0.0.4")), "the result at expiry must come from the new probe, not the old cached value")
+				assert.Equal(t, testCase.nextCode, status.Code(checker.EnsureReachable(t.Context(), "10.0.0.4")), "the result at expiry must come from the new probe, not the old cached value")
 				assert.Equal(t, 2, probes)
 			})
 		})
@@ -169,8 +169,8 @@ func TestClusterPingCacheDoesNotSerializeDifferentMGS(t *testing.T) {
 			}
 		}
 	})
-	go func() { results <- checker.EnsureReachable("10.0.0.4") }()
-	go func() { results <- checker.EnsureReachable("10.0.0.5") }()
+	go func() { results <- checker.EnsureReachable(t.Context(), "10.0.0.4") }()
+	go func() { results <- checker.EnsureReachable(t.Context(), "10.0.0.5") }()
 	var started []string
 	for range 2 {
 		select {
@@ -226,6 +226,14 @@ func TestClusterPingCacheEnsureReachable(t *testing.T) {
 			expectedMsg:  "type assertion failed for pingCache value",
 		},
 		{
+			desc: "client startup rejection preserves its retryable status",
+			getter: func(context.Context, string) (any, error) {
+				return nil, status.Error(codes.Unavailable, "Lustre client activation is incomplete")
+			},
+			expectedCode: codes.Unavailable,
+			expectedMsg:  "Lustre client activation is incomplete",
+		},
+		{
 			desc: "cache getter returns error",
 			getter: func(context.Context, string) (any, error) {
 				return nil, errors.New("cache getter failure")
@@ -241,7 +249,7 @@ func TestClusterPingCacheEnsureReachable(t *testing.T) {
 			require.NoError(t, err)
 			c := &clusterPingCache{cache: cache}
 
-			err = c.EnsureReachable("1.1.1.1")
+			err = c.EnsureReachable(t.Context(), "1.1.1.1")
 			if test.expectedCode == codes.OK {
 				require.NoError(t, err)
 				return

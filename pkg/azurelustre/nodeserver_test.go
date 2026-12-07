@@ -17,6 +17,7 @@ limitations under the License.
 package azurelustre
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -104,7 +105,7 @@ func TestEnsureMountPoint(t *testing.T) {
 			mounter := &fakeMounter{notMountPoint: new(testCase.notMountPoint), mountCheckError: testCase.lookupError}
 			driver.mounter = &mount.SafeFormatAndMount{Interface: mounter}
 
-			mounted, err := driver.ensureMountPoint(target)
+			mounted, err := driver.ensureMountPoint(t.Context(), target)
 
 			assert.Equal(t, testCase.mayBeMounted, mounted, "reported mount certainty must match the observed state")
 			if testCase.expectedError != nil {
@@ -139,7 +140,7 @@ func TestCreateSubDirValidation(t *testing.T) {
 			driver, mounter, _ := newNodeMountTestDriver(t)
 			mounter.mountCheckError = test.mountCheckError
 
-			err := driver.createSubDir(&lustreVolume{mgsIPAddress: "127.0.0.1", azureLustreName: DefaultLustreFsName}, test.mountPath, test.subDirPath, nil)
+			err := driver.createSubDir(t.Context(), &lustreVolume{mgsIPAddress: "127.0.0.1", azureLustreName: DefaultLustreFsName}, test.mountPath, test.subDirPath, nil)
 
 			require.Error(t, err)
 			assert.Equal(t, test.expectedCode, status.Code(err))
@@ -152,7 +153,7 @@ func TestInternalMountAndCleanupRejectEscapingPaths(t *testing.T) {
 	t.Run("mount rejects traversal before filesystem work", func(t *testing.T) {
 		driver, mounter, _ := newNodeMountTestDriver(t)
 
-		err := driver.internalMount(&lustreVolume{mgsIPAddress: "127.0.0.1", azureLustreName: DefaultLustreFsName}, "../target", nil)
+		err := driver.internalMount(t.Context(), &lustreVolume{mgsIPAddress: "127.0.0.1", azureLustreName: DefaultLustreFsName}, "../target", nil)
 
 		require.Error(t, err)
 		assert.Empty(t, mounter.GetLog())
@@ -160,11 +161,124 @@ func TestInternalMountAndCleanupRejectEscapingPaths(t *testing.T) {
 	t.Run("cleanup rejects traversal before unmount", func(t *testing.T) {
 		driver, mounter, _ := newNodeMountTestDriver(t)
 
-		err := driver.cleanupInternalMountIfPresent("../target")
+		err := driver.cleanupInternalMountIfPresent(t.Context(), "../target")
 
 		require.Error(t, err)
 		assert.Empty(t, mounter.GetLog())
 	})
+}
+
+type cancelAfterMount struct {
+	mount.Interface
+	cancel context.CancelFunc
+}
+
+func (m cancelAfterMount) MountSensitiveWithoutSystemdWithMountFlags(source, target, fsType string, options, sensitiveOptions, mountFlags []string) error {
+	err := m.Interface.MountSensitiveWithoutSystemdWithMountFlags(source, target, fsType, options, sensitiveOptions, mountFlags)
+	if err == nil {
+		m.cancel()
+	}
+	return err
+}
+
+func TestCancelledPublishReleasesItsTemporaryMountBeforeUnlocking(t *testing.T) {
+	d, mounter, _ := newNodeMountTestDriver(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	d.mounter.Interface = cancelAfterMount{Interface: mounter, cancel: cancel}
+	target := filepath.Join(t.TempDir(), "target")
+	id := "volume#lustrefs#127.0.0.1#child#f#"
+	request := &csi.NodePublishVolumeRequest{
+		VolumeId: id, TargetPath: target,
+		VolumeContext: map[string]string{VolumeContextMGSIPAddress: "127.0.0.1", VolumeContextSubDir: "child"},
+		VolumeCapability: &csi.VolumeCapability{
+			AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
+			AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER},
+		},
+	}
+	internal, err := getInternalMountPath(d.workingMountDir, target)
+	require.NoError(t, err)
+	unmount := mounter.UnmountFunc
+	mounter.UnmountFunc = func(path string) error {
+		require.Equal(t, internal, path)
+		_, retryErr := d.NodeUnpublishVolume(t.Context(), &csi.NodeUnpublishVolumeRequest{VolumeId: id, TargetPath: target})
+		require.Equal(t, codes.Aborted, status.Code(retryErr), "the caller's target must remain locked through cleanup")
+		return unmount(path)
+	}
+
+	_, err = d.NodePublishVolume(ctx, request)
+	require.Equal(t, codes.Canceled, status.Code(err))
+	require.Empty(t, mounter.MountPoints, "a cancelled publish must not keep the client busy with a private mount")
+	require.NoDirExists(t, internal)
+	require.Len(t, mounter.GetLog(), 2)
+}
+
+func TestNodeUnpublishRecoversLostPathsAndFailedUnmounts(t *testing.T) {
+	for _, scenario := range []string{"parent disappeared", "unmount fails then recovers", "cancelled cleanup"} {
+		t.Run(scenario, func(t *testing.T) {
+			driver, mounter, _ := newNodeMountTestDriver(t)
+			mounter.UnmountFunc = nil
+			driver.clientStartup = testClientStartup(t)
+			require.NoError(t, os.WriteFile(filepath.Join(driver.clientStateDir, "activation-incomplete"), nil, 0o600))
+			target := filepath.Join(t.TempDir(), "target")
+			if scenario == "parent disappeared" {
+				target = filepath.Join(t.TempDir(), "missing-parent", "target")
+			} else {
+				require.NoError(t, os.Mkdir(target, 0o700))
+			}
+			require.NoError(t, mounter.Mount("127.0.0.1@tcp:/lustrefs", target, "lustre", nil))
+			mounter.ResetLog()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			switch scenario {
+			case "unmount fails then recovers":
+				mounter.unmountError = errors.New("unmount temporarily unavailable")
+			case "cancelled cleanup":
+				cancel()
+			}
+			request := &csi.NodeUnpublishVolumeRequest{VolumeId: "volume", TargetPath: target}
+			_, err := driver.NodeUnpublishVolume(ctx, request)
+			if scenario != "parent disappeared" {
+				if scenario == "cancelled cleanup" {
+					require.Equal(t, codes.Canceled, status.Code(err))
+				} else {
+					require.Equal(t, codes.Internal, status.Code(err))
+				}
+				require.Len(t, mounter.MountPoints, 1, "failed cleanup must remain available for retry")
+				mounter.unmountError = nil
+				_, err = driver.NodeUnpublishVolume(t.Context(), request)
+			}
+			require.NoError(t, err, "cleanup must not require ready userspace or completed activation")
+			require.Empty(t, mounter.MountPoints)
+			require.NoDirExists(t, target)
+			require.Equal(t, []mount.FakeAction{{Action: "unmount", Target: target}}, mounter.GetLog())
+		})
+	}
+}
+
+func TestCancelledPublishPreservesFailedTemporaryCleanup(t *testing.T) {
+	driver, mounter, _ := newNodeMountTestDriver(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	driver.mounter.Interface = cancelAfterMount{Interface: mounter, cancel: cancel}
+	mounter.unmountError = errors.New("temporary cleanup unavailable")
+	target := filepath.Join(t.TempDir(), "target")
+	request := &csi.NodePublishVolumeRequest{
+		VolumeId: "volume#lustrefs#127.0.0.1#child#f#", TargetPath: target,
+		VolumeContext: map[string]string{VolumeContextMGSIPAddress: "127.0.0.1", VolumeContextSubDir: "child"},
+		VolumeCapability: &csi.VolumeCapability{
+			AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
+			AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER},
+		},
+	}
+	_, err := driver.NodePublishVolume(ctx, request)
+	require.Equal(t, codes.Canceled, status.Code(err), "failed cleanup must not hide caller cancellation")
+	require.Len(t, mounter.MountPoints, 1)
+	require.NotEqual(t, target, mounter.MountPoints[0].Path, "only the private mount may remain")
+	mounter.unmountError = nil
+	_, err = driver.NodeUnpublishVolume(t.Context(), &csi.NodeUnpublishVolumeRequest{VolumeId: request.GetVolumeId(), TargetPath: target})
+	require.NoError(t, err)
+	require.Empty(t, mounter.MountPoints)
 }
 
 func TestNodeUnpublishRetriesTemporaryCleanup(t *testing.T) {
@@ -284,7 +398,7 @@ func TestCreateSubDirPreservesCleanupErrors(t *testing.T) {
 			require.NoError(t, os.Mkdir(internalTarget, 0o700))
 			require.NoError(t, test.createParent(filepath.Join(internalTarget, "occupied")))
 
-			err := driver.createSubDir(&lustreVolume{mgsIPAddress: "127.0.0.1", azureLustreName: DefaultLustreFsName}, "target", "occupied/child", nil)
+			err := driver.createSubDir(t.Context(), &lustreVolume{mgsIPAddress: "127.0.0.1", azureLustreName: DefaultLustreFsName}, "target", "occupied/child", nil)
 
 			require.Error(t, err)
 			assert.Equal(t, codes.Unavailable, status.Code(err))
@@ -475,7 +589,7 @@ func TestPublishAndInternalMountPreservePreparationUncertainty(t *testing.T) {
 			require.True(t, acquired, "the failed publish must release its operation lock")
 			driver.volumeLocks.Release(request.GetVolumeId() + "-" + target)
 
-			err = driver.internalMount(&lustreVolume{mgsIPAddress: "127.0.0.1", azureLustreName: DefaultLustreFsName}, filepath.Base(target), nil)
+			err = driver.internalMount(t.Context(), &lustreVolume{mgsIPAddress: "127.0.0.1", azureLustreName: DefaultLustreFsName}, filepath.Base(target), nil)
 
 			require.Error(t, err)
 			assert.Equal(t, codes.Unavailable, status.Code(err), "temporary mount uncertainty must survive propagation")
@@ -528,7 +642,7 @@ func TestInternalMountReportsMountFailureAfterRemovingEmptyTarget(t *testing.T) 
 	driver.mounter = &mount.SafeFormatAndMount{Interface: &fakeMounter{mountError: errors.New("injected mount failure")}}
 	mountPath := "target"
 
-	err := driver.internalMount(&lustreVolume{mgsIPAddress: "127.0.0.1", azureLustreName: DefaultLustreFsName}, mountPath, nil)
+	err := driver.internalMount(t.Context(), &lustreVolume{mgsIPAddress: "127.0.0.1", azureLustreName: DefaultLustreFsName}, mountPath, nil)
 
 	require.Error(t, err)
 	assert.Equal(t, codes.Internal, status.Code(err), "successful cleanup establishes a final failed mount")
@@ -548,7 +662,7 @@ func TestInternalMountRecreatesExistingTarget(t *testing.T) {
 	err = mounter.Mount("127.0.0.1@tcp:/lustrefs", target, "lustre", nil)
 	require.NoError(t, err)
 
-	err = driver.internalMount(&lustreVolume{mgsIPAddress: "127.0.0.1", azureLustreName: DefaultLustreFsName}, mountPath, nil)
+	err = driver.internalMount(t.Context(), &lustreVolume{mgsIPAddress: "127.0.0.1", azureLustreName: DefaultLustreFsName}, mountPath, nil)
 
 	require.NoError(t, err)
 	assert.DirExists(t, target)
@@ -568,7 +682,7 @@ func TestInternalMountPreservesExistingMountWhenUnmountFails(t *testing.T) {
 	forceMounter := mount.MounterForceUnmounter(fakeMount)
 	driver.forceMounter = &forceMounter
 
-	err = driver.internalMount(&lustreVolume{mgsIPAddress: "127.0.0.1", azureLustreName: DefaultLustreFsName}, filepath.Base(target), nil)
+	err = driver.internalMount(t.Context(), &lustreVolume{mgsIPAddress: "127.0.0.1", azureLustreName: DefaultLustreFsName}, filepath.Base(target), nil)
 
 	require.Error(t, err)
 	assert.Equal(t, codes.Unavailable, status.Code(err))

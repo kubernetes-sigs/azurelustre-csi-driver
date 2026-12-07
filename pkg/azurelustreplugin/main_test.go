@@ -32,7 +32,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 	"sigs.k8s.io/azurelustre-csi-driver/pkg/azurelustre"
 )
 
@@ -201,6 +204,73 @@ func TestRunPreDeleteCheckDeadline(t *testing.T) {
 	err := runPreDeleteCheck(time.Millisecond, "test.csi.example.com", check)
 
 	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+type livenessTestServer struct {
+	csi.UnimplementedIdentityServer
+	unresponsive bool
+}
+
+func (s *livenessTestServer) GetPluginInfo(ctx context.Context, _ *csi.GetPluginInfoRequest) (*csi.GetPluginInfoResponse, error) {
+	if s.unresponsive {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return &csi.GetPluginInfoResponse{Name: "test.csi.example.com", VendorVersion: "test"}, nil
+}
+
+func (*livenessTestServer) Probe(context.Context, *csi.ProbeRequest) (*csi.ProbeResponse, error) {
+	return &csi.ProbeResponse{Ready: wrapperspb.Bool(false)}, nil
+}
+
+func TestCheckLiveness(t *testing.T) {
+	t.Run("invalid endpoint", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		require.ErrorContains(t, checkLiveness(ctx, "unix://%zz"), "could not connect to CSI endpoint")
+	})
+	for _, scenario := range []string{"initializing", "unresponsive", "missing endpoint"} {
+		t.Run(scenario, func(t *testing.T) {
+			address := "unix://" + filepath.Join(t.TempDir(), "csi.sock")
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if scenario != "missing endpoint" {
+				server := &livenessTestServer{unresponsive: scenario == "unresponsive"}
+				finished := make(chan error, 1)
+				go func() { finished <- azurelustre.RunGRPCServer(ctx, address, server, nil, nil) }()
+				t.Cleanup(func() {
+					cancel()
+					require.NoError(t, <-finished)
+				})
+				connection, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+				require.NoError(t, err)
+				probe, probeErr := csi.NewIdentityClient(connection).Probe(ctx, &csi.ProbeRequest{}, grpc.WaitForReady(true))
+				require.NoError(t, connection.Close())
+				require.NoError(t, probeErr)
+				assert.False(t, probe.GetReady().GetValue())
+			}
+			if scenario != "initializing" {
+				checkCtx, stop := context.WithTimeout(ctx, 50*time.Millisecond)
+				defer stop()
+				assert.Equal(t, codes.DeadlineExceeded, status.Code(checkLiveness(checkCtx, address)))
+				return
+			}
+			require.NoError(t, checkLiveness(ctx, address), "not-ready CSI must remain live")
+			originalFlags, originalArgs := flag.CommandLine, os.Args
+			originalEndpoint, originalCheck := *endpoint, *livenessCheck
+			flag.CommandLine = flag.NewFlagSet(originalFlags.Name(), flag.ContinueOnError)
+			originalFlags.VisitAll(func(f *flag.Flag) {
+				flag.CommandLine.Var(f.Value, f.Name, f.Usage)
+			})
+			t.Cleanup(func() {
+				flag.CommandLine, os.Args = originalFlags, originalArgs
+				*endpoint, *livenessCheck = originalEndpoint, originalCheck
+			})
+			os.Args = []string{originalArgs[0], "--liveness-check", "--endpoint=" + address}
+			t.Setenv(azurelustre.DefaultAzureConfigFileEnv, filepath.Join(t.TempDir(), "missing.json"))
+			require.NoError(t, run(), "liveness dispatch must not initialize a driver or require Azure configuration")
+		})
+	}
 }
 
 func TestHandleFailure(t *testing.T) {
