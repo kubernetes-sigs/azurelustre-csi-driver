@@ -933,7 +933,7 @@ k8s.io/utils/keymutex
 k8s.io/utils/net
 k8s.io/utils/ptr
 k8s.io/utils/trace
-# sigs.k8s.io/cloud-provider-azure v1.36.11
+# sigs.k8s.io/cloud-provider-azure v1.36.12
 ## explicit; go 1.26.0
 sigs.k8s.io/cloud-provider-azure/pkg/cache
 sigs.k8s.io/cloud-provider-azure/pkg/consts
