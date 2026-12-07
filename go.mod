@@ -23,7 +23,7 @@ require (
 	k8s.io/klog/v2 v2.140.0
 	k8s.io/mount-utils v0.36.6
 	k8s.io/utils v0.0.0-20261023123148-ca04ba58ecab
-	sigs.k8s.io/cloud-provider-azure v1.36.11
+	sigs.k8s.io/cloud-provider-azure v1.36.12
 	sigs.k8s.io/cloud-provider-azure/pkg/azclient v0.21.7
 	sigs.k8s.io/cloud-provider-azure/pkg/azclient/configloader v0.16.1
 	sigs.k8s.io/yaml v1.6.0
