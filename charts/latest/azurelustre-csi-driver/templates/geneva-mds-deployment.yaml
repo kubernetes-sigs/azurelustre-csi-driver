@@ -1,0 +1,226 @@
+{{- if include "azurelustre.genevaEnabled" . }}
+{{- $route := .Values.logging.geneva }}
+{{- with .Files.Get "files/geneva-profile" }}
+{{- $profile := trim . }}
+{{- $routes := (fromYaml ($.Files.Get "files/geneva.yaml")).routes }}
+{{- $route = required "unknown Geneva release profile" (index $routes $profile) }}
+{{- if not (and (kindIs "string" $route.configVersion) (regexMatch `^[0-9][A-Za-z0-9._-]{0,63}$` $route.configVersion)) }}
+{{- fail (printf "Geneva %s route needs an approved GCS configVersion in files/geneva.yaml" $profile) }}
+{{- end }}
+{{- $_ := set $route "environment" "DiagnosticsProd" }}
+{{- range $key := list "environment" "account" "namespace" "configVersion" }}
+{{- with index $.Values.logging.geneva $key }}
+{{- if ne . (index $route $key) }}{{ fail "Geneva destination is fixed by the extension package; logging.enabled=false opts out" }}{{ end }}
+{{- end }}
+{{- end }}
+{{- if ne $.Values.logging.geneva.source "k8scontainers" }}
+{{- fail "logging.geneva.source is fixed by the extension package" }}
+{{- end }}
+{{- end }}
+{{- if not (include "azurelustre.genevaIdentityEnabled" .) }}
+{{- fail "logging.enabled requires Azure.Identity.isEnabled=true and Azure.Identity.MSIAdapterYaml" }}
+{{- end }}
+{{- $region := include "azurelustre.genevaRegion" . }}
+{{- $port := toString .Values.logging.geneva.fluentForwardPort }}
+{{- if or (not (regexMatch `^[1-9][0-9]{0,4}$` $port)) (gt (int $port) 65535) }}
+{{- fail "logging.geneva.fluentForwardPort must be an integer from 1 through 65535" }}
+{{- end }}
+{{- range $key := list "environment" "account" "namespace" "configVersion" }}
+{{- $value := index $route $key }}
+{{- if or (not (kindIs "string" $value)) (eq (trim $value) "") (ne (trim $value) $value) }}
+{{- fail (printf "logging.geneva.%s must be a nonempty string without surrounding whitespace" $key) }}
+{{- end }}
+{{- end }}
+{{- $replicas := toString .Values.logging.geneva.replicas }}
+{{- if not (regexMatch `^[1-9][0-9]*$` $replicas) }}
+{{- fail "logging.geneva.replicas must be a positive integer when logging is enabled" }}
+{{- end }}
+{{- $tenant := include "azurelustre.genevaTenant" . }}
+{{- $role := include "azurelustre.genevaRole" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "azurelustre.genevaMdsServiceName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/component: geneva-mds
+    {{- include "azurelustre.labels" . | nindent 4 }}
+spec:
+  replicas: {{ $replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: geneva-mds
+      {{- include "azurelustre.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: geneva-mds
+        {{- include "azurelustre.selectorLabels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "azurelustre.serviceAccountNameGenevaMds" . }}
+      nodeSelector:
+        kubernetes.io/os: linux
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: type
+                    operator: NotIn
+                    values:
+                      - virtual-kubelet
+                  - key: kubernetes.azure.com/cluster
+                    operator: Exists
+                  - key: kubernetes.io/os
+                    operator: In
+                    values:
+                      - linux
+      {{- if ne $replicas "1" }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/component: geneva-mds
+              {{- include "azurelustre.selectorLabels" . | nindent 14 }}
+      {{- end }}
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      tolerations:
+        {{- toYaml .Values.logging.geneva.tolerations | nindent 8 }}
+      containers:
+{{ .Values.Azure.Identity.MSIAdapterYaml | nindent 8 }}
+          name: addon-token-adapter
+        - name: mdsd
+          image: {{ include "azurelustre.genevaImage" (list . "geneva") }}
+          imagePullPolicy: {{ .Values.logging.geneva.image.pullPolicy }}
+          command: ["/start_mdsd.sh"]
+          args: []
+          env:
+            - name: MONITORING_GCS_AUTH_ID_TYPE
+              value: AuthMSIToken
+            - name: MONITORING_GCS_ENVIRONMENT
+              value: {{ $route.environment | quote }}
+            - name: MONITORING_GCS_ACCOUNT
+              value: {{ $route.account | quote }}
+            - name: MONITORING_GCS_NAMESPACE
+              value: {{ $route.namespace | quote }}
+            - name: MONITORING_GCS_REGION
+              value: {{ $region | quote }}
+            - name: MONITORING_CONFIG_VERSION
+              value: {{ $route.configVersion | quote }}
+            - name: MONITORING_USE_GENEVA_CONFIG_SERVICE
+              value: "true"
+            - name: MDSD_CONFIG_DIR
+              value: /geneva/geneva_config
+            - name: MDSD_DEFAULT_LOG_DIR
+              value: /geneva/geneva_logs
+            - name: MDSD_LOG_DIR
+              value: /geneva/geneva_logs
+            - name: MDSD_RUN_DIR
+              value: /var/run/mdsd
+            - name: FLUENTD_PORT
+              value: {{ .Values.logging.geneva.fluentForwardPort | quote }}
+            - name: LOCAL_BINDING
+              value: "0"
+            - name: ENABLE_GIG_BRIDGE_MODE
+              value: "1"
+            # GIG enables optional agent self-monitoring by default.
+            - name: ENABLE_MONMON
+              value: "0"
+            # The adapter supplies tokens, not VM metadata. Use the injected
+            # cluster metadata instead of blocking GIG startup on VM IMDS.
+            # This is the canonical Linux-agent flag used by the ACStor and
+            # BCDR extension implementations.
+            - name: SKIP_IMDS_LOOKUP_FOR_LEGACY_AUTH
+              value: "true"
+            # Geneva is enabled only on Azure public cloud.
+            - name: customEnvironment
+              value: AzurePublicCloud
+            - name: customRegion
+              value: {{ $region | quote }}
+            - name: customResourceId
+              value: {{ required "logging.enabled requires Azure.Cluster.ResourceId for GIG metadata" .Values.Azure.Cluster.ResourceId | quote }}
+            - name: ENABLE_PERSISTENT_EVENT
+              value: "true"
+            - name: MDSD_MSGPACK_SORT_COLUMNS
+              value: "1"
+            # Bound malformed msgpack allocations while retaining the Linux
+            # Agent defaults for individual field/container limits.
+            - name: MDSD_RLIMIT_AS_MB
+              value: "2048"
+            - name: DOCKER_LOGGING
+              value: "true"
+            # AKS Automatic restricts capability elevation used by older
+            # Linux-agent startup paths.
+            - name: MDSD_DAEMON_TEMPORARY_ELEVATION_DISABLED
+              value: "true"
+            - name: TENANT
+              value: {{ $tenant | quote }}
+            - name: ROLE
+              value: {{ $role | quote }}
+            - name: GENEVA_POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: GENEVA_POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: ROLEINSTANCE
+              value: "$(GENEVA_POD_NAMESPACE).$(GENEVA_POD_NAME)"
+            - name: MONITORING_TENANT
+              value: {{ $tenant | quote }}
+            - name: MONITORING_ROLE
+              value: {{ $role | quote }}
+            - name: MONITORING_ROLE_INSTANCE
+              value: "$(ROLEINSTANCE)"
+          ports:
+            - name: mds-forward-tcp
+              containerPort: {{ .Values.logging.geneva.fluentForwardPort }}
+              protocol: TCP
+          startupProbe:
+            tcpSocket:
+              port: mds-forward-tcp
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            failureThreshold: 24
+          readinessProbe:
+            tcpSocket:
+              port: mds-forward-tcp
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: mds-forward-tcp
+            initialDelaySeconds: 15
+            periodSeconds: 60
+          # MDSD runs as root but needs no Linux capabilities with temporary
+          # elevation disabled; its writable paths are emptyDir volumes.
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.logging.geneva.resources | nindent 12 }}
+          volumeMounts:
+            - name: mdsd-runtime
+              mountPath: /var/run/mdsd
+            - name: mdsd-config
+              mountPath: /geneva/geneva_config
+            - name: mdsd-logs
+              mountPath: /geneva/geneva_logs
+            - name: mdsd-persistence
+              mountPath: /var/opt/microsoft/linuxmonagent
+      volumes:
+        - name: mdsd-runtime
+          emptyDir: {sizeLimit: 32Mi}
+        - name: mdsd-config
+          emptyDir: {sizeLimit: 64Mi}
+        - name: mdsd-logs
+          emptyDir: {sizeLimit: 128Mi}
+        - name: mdsd-persistence
+          emptyDir: {sizeLimit: 256Mi}
+{{- end }}

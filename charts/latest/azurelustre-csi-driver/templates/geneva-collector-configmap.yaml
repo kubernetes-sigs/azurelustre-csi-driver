@@ -1,0 +1,159 @@
+{{- if include "azurelustre.genevaEnabled" . }}
+{{- $source := required "logging.geneva.source is required when logging.enabled=true" .Values.logging.geneva.source }}
+{{- if not (regexMatch `^[A-Za-z][A-Za-z0-9_-]*$` $source) }}{{ fail "logging.geneva.source must be a literal Forward tag, separate from kube.*" }}{{ end }}
+{{- $approved := dict "controller" (list "azurelustre" "csi-provisioner" "liveness-probe") "node" (list "azurelustre" "lustre-loader" "node-driver-registrar" "liveness-probe") }}
+{{- $paths := list }}
+{{- range $component, $containers := $approved }}
+  {{- /* Kubernetes may keep only the first 58 bytes before the generated pod suffix. */}}
+  {{- $prefix := printf "%s-%s-" (include "azurelustre.fullname" $) $component | trunc 58 }}
+  {{- range $containers }}
+    {{- $paths = append $paths (printf "/var/log/containers/%s*_%s_%s-*.log" $prefix $.Release.Namespace .) }}
+  {{- end }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "azurelustre.fullname" . }}-geneva-collector
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/component: geneva-collector
+    {{- include "azurelustre.labels" . | nindent 4 }}
+data:
+  geneva-messages.lua: |-
+    {{- required "Geneva message catalog is missing" (.Files.Get "files/geneva-messages.lua") | nindent 4 }}
+  fluent-bit.conf: |-
+    [SERVICE]
+        Flush                 5
+        Daemon                off
+        Log_Level             info
+        HTTP_Server           On
+        HTTP_Listen           0.0.0.0
+        HTTP_Port             2020
+        Health_Check          On
+        storage.metrics       On
+
+    [INPUT]
+        Name                  tail
+        Tag                   kube.*
+        Path                  {{ $paths | uniq | join "," }}
+        multiline.parser      cri
+        DB                    /tmp/azurelustre-tail.db
+        DB.Compare_Filename   On
+        Read_from_Head        On
+        Mem_Buf_Limit         10MB
+        Buffer_Max_Size       32K
+        Skip_Long_Lines       On
+
+    [FILTER]
+        Name                  kubernetes
+        Match                 kube.*
+        Kube_URL              https://${KUBERNETES_SERVICE_HOST}:${KUBERNETES_SERVICE_PORT}
+        Kube_CA_File          /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+        Kube_Token_File       /var/run/secrets/kubernetes.io/serviceaccount/token
+        Kube_Tag_Prefix       kube.var.log.containers.
+        Merge_Log             Off
+        K8S-Logging.Parser    Off
+        K8S-Logging.Exclude   Off
+        Annotations           Off
+        Labels                On
+        Buffer_Size           128K
+
+    # Discard any supplied output fields or lifted/approval keys before classification.
+    [FILTER]
+        Name                  record_modifier
+        Match                 kube.*
+        Allowlist_key         kubernetes
+        Allowlist_key         log
+        Allowlist_key         message
+        Allowlist_key         logtag
+        Allowlist_key         _p
+        Allowlist_key         time
+        Allowlist_key         stream
+        Allowlist_key         multiline_truncated
+
+    [FILTER]
+        Name                  nest
+        Match                 kube.*
+        Operation             lift
+        Nested_under          kubernetes
+        Add_prefix            kubernetes_
+
+    # Only the matching component rule below can promote a container to the output schema.
+    {{- range $component, $containers := $approved }}
+    [FILTER]
+        Name                  modify
+        Match                 kube.*
+        Condition             Key_value_equals kubernetes_namespace_name {{ $.Release.Namespace }}
+        Condition             Key_value_equals $kubernetes_labels['app.kubernetes.io/instance'] {{ $.Release.Name }}
+        Condition             Key_value_equals $kubernetes_labels['app.kubernetes.io/name'] {{ include "azurelustre.name" $ }}
+        Condition             Key_value_equals $kubernetes_labels['app.kubernetes.io/component'] {{ $component }}
+        {{- if eq $component "node" }}
+        Condition             Key_value_matches $kubernetes_labels['flavor'] ^(jammy|noble|azurelinux3)$
+        {{- end }}
+        Condition             Key_value_matches kubernetes_container_name ^({{ join "|" $containers }})$
+        Rename                kubernetes_container_name ContainerName
+
+    {{- end }}
+    [FILTER]
+        Name                  grep
+        Alias                 geneva_source_rejections
+        Match                 kube.*
+        Regex                 ContainerName ^.+$
+
+    [FILTER]
+        Name                  lua
+        Match                 kube.*
+        Script                /fluent-bit/etc/geneva-messages.lua
+        Call                  sanitize
+        Protected_Mode        On
+        Time_As_Table         On
+        Type_Int_Key          Level
+
+    # Only the catalog can set this marker; even an unchanged record on Lua error cannot pass.
+    [FILTER]
+        Name                  grep
+        Alias                 geneva_message_rejections
+        Match                 kube.*
+        Regex                 GenevaCatalog ^accepted$
+
+    [FILTER]
+        Name                  modify
+        Match                 kube.*
+        Add                   ServiceName AMLFSCSI
+        Add                   LogSourceName {{ $source }}
+        Add                   ClusterResourceId {{ required "logging.enabled requires Azure.Cluster.ResourceId for log correlation" .Values.Azure.Cluster.ResourceId | quote }}
+        Add                   ExtensionResourceId {{ include "azurelustre.genevaExtensionResourceId" . | quote }}
+        Add                   Region {{ include "azurelustre.genevaRegion" . | quote }}
+
+    [FILTER]
+        Name                  rewrite_tag
+        Match                 kube.*
+        Rule                  $ContainerName ^.+$ {{ $source }} false
+        Emitter_Name          amlfs_k8scontainers
+        Emitter_Mem_Buf_Limit 10M
+
+    [FILTER]
+        Name                  record_modifier
+        Match                 {{ $source }}
+        Allowlist_key         ServiceName
+        Allowlist_key         LogSourceName
+        Allowlist_key         ClusterResourceId
+        Allowlist_key         ExtensionResourceId
+        Allowlist_key         Region
+        Allowlist_key         Level
+        Allowlist_key         Message
+        Allowlist_key         PodName
+        Allowlist_key         ContainerName
+        Allowlist_key         NamespaceName
+        Allowlist_key         Node
+
+    [OUTPUT]
+        Name                  forward
+        Match                 {{ $source }}
+        Host                  {{ include "azurelustre.genevaMdsServiceName" . }}.{{ .Release.Namespace }}.svc.cluster.local
+        Port                  {{ .Values.logging.geneva.fluentForwardPort }}
+        # MDSD's Fluent Forward parser expects an epoch integer rather than
+        # Fluent Bit's default MessagePack timestamp extension.
+        Time_as_Integer       True
+        Retry_Limit           False
+{{- end }}

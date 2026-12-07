@@ -1,0 +1,17 @@
+# Chart-owned release settings, not install-time Helm values.
+routes:
+  test:
+    account: AZSCTestLogs
+    namespace: AZSCTestCSI
+    configVersion: "1.0"  # GCS config revision approved for this namespace.
+  production:
+    account: AZSClogs
+    namespace: AZSCSILogs
+    configVersion: "1.0"  # Approved independently; never copy the test revision.
+images:
+  geneva:
+    repository: mcr.microsoft.com/geneva/distroless/mdsd
+    tag: recommended@sha256:5c29681bb4b38d08ca21c31c4553bab72e8e9c260dc0ec875e1d014268a9e580
+  collector:
+    repository: mcr.microsoft.com/oss/v2/fluent/fluent-bit
+    tag: v5.1.2-3@sha256:eb3e2e068172121a9ca133c5d17784df770dacc104f20c7d4a7df5f1c70e8a08

@@ -223,6 +223,83 @@ IsWorkloadIdentityEnabled: "Disabled"
 IdentityClientId: ""
 IdentityTenantId: ""
 
+# Azure Extension Manager values used by the public managed-AKS extension
+# installation. The platform injects these values. Local Helm tests can supply
+# the same metadata, but must also establish real identity/token prerequisites.
+Azure:
+  Cluster:
+    Cloud: ""
+    Region: ""
+    ResourceId: ""
+  Extension:
+    Name: ""
+    ResourceId: ""
+  Identity:
+    isEnabled: false
+    MSIAdapterYaml: ""
+
+logging:
+  # Unset: off for standalone Helm; on for managed packages in Azure public
+  # cloud only. Boolean false (including "false" from AKS) always opts out.
+  enabled: null
+  geneva:
+    # Standalone opt-in only. Managed routes are fixed in files/geneva.yaml.
+    account: ""
+    namespace: ""
+    # Must exactly match a dynamic source in the centrally managed Geneva config.
+    source: k8scontainers
+    environment: ""
+    region: ""
+    # Tenant=cluster subscription ID; Role=canonical cluster ARM ID with "/"
+    # replaced by "_"; RoleInstance=<namespace>.<exporter pod name>. A Role
+    # with characters other than ASCII letters, digits, "_", ".", "(", ")" or
+    # "-" replaces each such character with "-" and appends "." plus 12 hex
+    # digits of its SHA-256 hash.
+    # Leave these empty to derive them. Explicit values must match that mapping.
+    # Record, routing, and authentication resource IDs are not transformed.
+    tenant: ""
+    role: ""
+    configVersion: ""
+    fluentForwardPort: 8130
+    # Defaults to Azure.Extension.ResourceId; one must be supplied for log correlation.
+    extensionResourceId: ""
+    replicas: 1
+    image:
+      pullPolicy: IfNotPresent
+    resources:
+      limits:
+        cpu: 100m
+        memory: 600Mi
+        ephemeral-storage: 768Mi
+      requests:
+        cpu: 20m
+        memory: 256Mi
+        ephemeral-storage: 128Mi
+    tolerations:
+      - key: "node-role.kubernetes.io/master"
+        operator: "Exists"
+        effect: "NoSchedule"
+      - key: "node-role.kubernetes.io/controlplane"
+        operator: "Exists"
+        effect: "NoSchedule"
+      - key: "node-role.kubernetes.io/control-plane"
+        operator: "Exists"
+        effect: "NoSchedule"
+  collector:
+    image:
+      pullPolicy: IfNotPresent
+    resources:
+      limits:
+        cpu: 200m
+        memory: 256Mi
+        ephemeral-storage: 128Mi
+      requests:
+        cpu: 20m
+        memory: 64Mi
+        ephemeral-storage: 32Mi
+    # Additional tolerations; the collector already inherits the CSI controller and node sets.
+    tolerations: []
+
 imagePullSecrets: []
 nameOverride: ""
 fullnameOverride: ""

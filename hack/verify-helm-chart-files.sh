@@ -65,14 +65,23 @@ for flavor in ${ALL_FLAVORS}; do
   CHARTS_FOR_DEPLOY_FILE["deploy/csi-azurelustre-node-${flavor}.yaml"]="templates/node-daemonset-${flavor}.yaml"
 done
 
-# Templates that intentionally have NO deploy/ equivalent. These are Helm
-# lifecycle hooks (helm.sh/hook) that only run inside `helm install/uninstall`;
-# there is no meaningful `kubectl apply` static manifest for them, so they are
-# exempt from the deploy<->charts mirror enforced by check_unlisted_files.
+# Templates that intentionally have NO deploy/ equivalent, exempt from the
+# deploy<->charts mirror enforced by check_unlisted_files:
+# - Helm lifecycle hooks (helm.sh/hook) that only run inside
+#   `helm install/uninstall`; there is no meaningful `kubectl apply` manifest.
+# - Optional extension-only Geneva logging resources, which require
+#   logging.enabled and explicit public-cloud metadata.
 # Keyed by template basename.
 declare -A CHART_ONLY_TEMPLATES=(
   ["predelete-guard-job.yaml"]=1
   ["predelete-guard-rbac.yaml"]=1
+  ["geneva-collector-configmap.yaml"]=1
+  ["geneva-collector-daemonset.yaml"]=1
+  ["geneva-mds-deployment.yaml"]=1
+  ["geneva-mds-networkpolicy.yaml"]=1
+  ["geneva-mds-rbac.yaml"]=1
+  ["geneva-mds-service.yaml"]=1
+  ["geneva-mds-serviceaccount.yaml"]=1
 )
 
 yq_format() {
@@ -121,7 +130,7 @@ check_unlisted_files() {
     fi
   done
   for file in ${all_charts_files}; do
-    # Helm-only lifecycle hooks have no deploy/ counterpart by design; skip them.
+    # Chart-only templates have no deploy/ counterpart by design; skip them.
     if [[ -n "${CHART_ONLY_TEMPLATES[$(basename "${file}")]:-}" ]]; then
       continue
     fi
@@ -639,6 +648,645 @@ check_workload_identity() {
   echo "Workload identity renders correctly (annotations land on ${sa_name})"
 }
 
+check_geneva_logging() {
+  local version=${1}
+  local chart_dir="./charts/${version}/azurelustre-csi-driver"
+  local values_file="${DIFF_TEMP_DIR}/geneva-values.yaml"
+  local rendered_file="${DIFF_TEMP_DIR}/geneva-rendered.yaml"
+  local metadata_error_file="${DIFF_TEMP_DIR}/geneva-metadata-error.txt"
+  local namespace
+  local collector_config service_name deployment_name forward_host
+  local scenario release_name fullname_override long_release long_fullname
+  local missing_metadata metadata_field cluster_resource_id extension_resource_id
+  local expected_role identity_case identity_resource_id identity_extension_id expected_identity_role
+  local cloud_setting dimension_override invalid_setting
+  local package_dir="${DIFF_TEMP_DIR}/geneva-package"
+  local baseline_file="${DIFF_TEMP_DIR}/geneva-baseline.yaml"
+  local version_file="${DIFF_TEMP_DIR}/geneva-version.yaml"
+  local changed_file="${DIFF_TEMP_DIR}/geneva-config-change.yaml"
+  local base_checksum changed_checksum
+
+  echo "== Checking opt-in Geneva configuration for version: ${version} =="
+
+  # Render-only identity fixture; no credentials or live cluster are needed.
+  cat > "${values_file}" <<'EOF'
+fullnameOverride: geneva-chart-test
+Azure:
+  Cluster:
+    Cloud: AZUREPUBLICCLOUD
+    Region: westus
+    ResourceId: /subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/test/providers/Microsoft.ContainerService/managedClusters/chart-test
+  Extension:
+    Name: geneva-test-extension
+    ResourceId: /subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/test/providers/Microsoft.ContainerService/managedClusters/chart-test/providers/Microsoft.KubernetesConfiguration/extensions/geneva-test-extension
+  Identity:
+    isEnabled: true
+    MSIAdapterYaml: |
+      - image: example.invalid/addon-token-adapter:chart-test
+        args:
+          - --secret-namespace=kube-system
+          - --secret-name=extensions-aad-msi-token
+logging:
+  geneva:
+    environment: fixture
+    account: fixture
+    namespace: fixture
+    configVersion: "1.0"
+EOF
+  cluster_resource_id=$(yq eval '.Azure.Cluster.ResourceId' "${values_file}")
+  extension_resource_id=$(yq eval '.Azure.Extension.ResourceId' "${values_file}")
+  expected_role="${cluster_resource_id,,}"
+  expected_role="${expected_role//\//_}"
+
+  local managed="${DIFF_TEMP_DIR}/managed-${version}" platform="${DIFF_TEMP_DIR}/platform.yaml" profile expected
+  cp -R "${chart_dir}" "${managed}"
+  yq eval 'del(.logging)' "${values_file}" > "${platform}"
+  for profile in test production; do
+    printf '%s\n' "${profile}" > "${managed}/files/geneva-profile"
+    if ! helm template chart-test "${managed}" -f "${platform}" > /dev/null; then
+      echo "ERROR: the shipped ${profile} Geneva route must render"
+      return 1
+    fi
+  done
+  # Synthetic revisions keep the route checks independent of the approved values.
+  printf 'test\n' > "${managed}/files/geneva-profile"
+  yq eval -i '.routes.test.configVersion = "" | .routes.production.configVersion = "2.2"' "${managed}/files/geneva.yaml"
+  if helm template chart-test "${managed}" -f "${platform}" > /dev/null 2> "${metadata_error_file}" ||
+    ! grep -q 'approved GCS configVersion' "${metadata_error_file}"; then
+    echo "ERROR: a test release must not fall back to the production revision"
+    return 1
+  fi
+  yq eval -i '.routes.test.configVersion = "1.1"' "${managed}/files/geneva.yaml"
+  for profile in test production; do
+    printf '%s\n' "${profile}" > "${managed}/files/geneva-profile"
+    expected="DiagnosticsProd/AZSCTestLogs/AZSCTestCSI/1.1"
+    if [[ ${profile} == production ]]; then expected="DiagnosticsProd/AZSClogs/AZSCSILogs/2.2"; fi
+    # shellcheck disable=SC2016 # $e belongs to yq's reduction, not the shell.
+    if ! helm template chart-test "${managed}" -f "${platform}" > "${rendered_file}" ||
+      ! EXPECTED="${expected}" yq eval --exit-status '
+        select(.kind == "Deployment" and .metadata.labels."app.kubernetes.io/component" == "geneva-mds")
+        | .spec.template.spec.containers[] | select(.name == "mdsd")
+        | .env[] as $e ireduce ({}; .[$e.name] = $e.value)
+        | [.MONITORING_GCS_ENVIRONMENT, .MONITORING_GCS_ACCOUNT, .MONITORING_GCS_NAMESPACE, .MONITORING_CONFIG_VERSION]
+        | join("/") == strenv(EXPECTED)
+      ' "${rendered_file}" > /dev/null; then
+      echo "ERROR: incorrect managed ${profile} Geneva route"
+      return 1
+    fi
+  done
+  for invalid_setting in logging.geneva.account=other logging.geneva.source=other logging.geneva.image.tag=other logging.collector.image.repository=other; do
+    if helm template chart-test "${managed}" -f "${platform}" --set-string "${invalid_setting}" > /dev/null 2> "${metadata_error_file}" ||
+      ! grep -q 'fixed by the extension package' "${metadata_error_file}"; then
+      echo "ERROR: managed package did not reject ${invalid_setting}"
+      return 1
+    fi
+  done
+  for cloud_setting in logging.enabled=false Azure.Cluster.Cloud=AzureUSGovernmentCloud Azure.Cluster.Cloud=unknown Azure.Cluster.Cloud=; do
+    if ! helm template chart-test "${managed}" -f "${platform}" --set-string "${cloud_setting}" > "${rendered_file}" ||
+      grep -q '^# Source: .*/templates/geneva-' "${rendered_file}"; then
+      echo "ERROR: managed Geneva rendered with ${cloud_setting}"
+      return 1
+    fi
+  done
+  if ! helm template chart-test "${managed}" -f "${platform}" --set-string "Azure.Cluster.Cloud= azurepubliccloud " > "${rendered_file}" ||
+    ! yq eval --exit-status '
+      select(.kind == "Deployment" and .metadata.labels."app.kubernetes.io/component" == "geneva-mds")
+      | .spec.template.spec.containers[] | select(.name == "mdsd")
+      | .env[] | select(.name == "customEnvironment") | .value == "AzurePublicCloud"
+    ' "${rendered_file}" > /dev/null; then
+    echo "ERROR: managed Geneva must normalize the Azure public cloud name"
+    return 1
+  fi
+
+  for cloud_setting in \
+    Azure.Cluster.Cloud=AZURECHINACLOUD Azure.Cluster.Cloud=AZUREUSGOVERNMENTCLOUD \
+    Azure.Cluster.Cloud=unknown \
+    Azure.Cluster.Cloud= Azure.Cluster.Cloud=null Azure.Cluster=null Azure=null; do
+    if ! helm template chart-test "${chart_dir}" --namespace azurelustre-system \
+      --set "logging.enabled=true" --set "${cloud_setting}" \
+      --set-string "logging.geneva.account=" --set "logging.geneva.replicas=0" > "${rendered_file}"; then
+      echo "ERROR: disabled cloud must not require telemetry metadata (${cloud_setting})"
+      return 1
+    fi
+    if grep -q '^# Source: .*/templates/geneva-' "${rendered_file}"; then
+      echo "ERROR: Geneva resources rendered for a disabled cloud (${cloud_setting})"
+      return 1
+    fi
+  done
+  if ! helm template chart-test "${chart_dir}" --namespace azurelustre-system \
+    --set-string "logging.enabled=false" --set-string "Azure.Cluster.Cloud=AZUREPUBLICCLOUD" \
+    > "${rendered_file}" \
+    || grep -q '^# Source: .*/templates/geneva-' "${rendered_file}"; then
+    echo "ERROR: string-valued logging.enabled=false must disable telemetry"
+    return 1
+  fi
+
+  local -a enabled=(chart-test "${chart_dir}" --namespace azurelustre-system --values "${values_file}" --set logging.enabled=true)
+  for invalid_setting in 'logging.geneva.source=*' 'logging.geneva.source=kube.raw' 'logging.geneva.environment=' 'logging.geneva.account= ' \
+    'logging.geneva.namespace=' 'logging.geneva.configVersion=' 'logging.geneva.replicas=0' \
+    'Azure.Extension.ResourceId=friendly-name' 'logging.enabled=ture' \
+    'logging.geneva.region=eastus' 'logging.geneva.fluentForwardPort=65536' 'logging.geneva.fluentForwardPort=0' \
+    "logging.geneva.extensionResourceId=${extension_resource_id}-other" \
+    "logging.geneva.extensionResourceId=${cluster_resource_id}-other/providers/Microsoft.KubernetesConfiguration/extensions/test"; do
+    if helm template "${enabled[@]}" --set-string "${invalid_setting}" > "${rendered_file}" 2> "${metadata_error_file}" \
+      || ! grep -Fq "${invalid_setting%%=*}" "${metadata_error_file}"; then
+      echo "ERROR: expected field-specific rejection for ${invalid_setting}"
+      cat "${metadata_error_file}"
+      return 1
+    fi
+  done
+
+  if ! helm template "${enabled[@]}" \
+    --set-json 'controller.tolerations=[{"key":"custom-controller","operator":"Exists"}]' \
+    --set-json 'node.tolerations=[{"key":"custom-node","operator":"Exists"}]' \
+    --set-json 'logging.collector.tolerations=[{"key":"custom-node","operator":"Exists"},{"key":"extra","operator":"Exists"}]' \
+    --set logging.geneva.replicas=2 --set logging.geneva.fluentForwardPort=18130 > "${rendered_file}"; then
+    return 1
+  fi
+  if ! yq eval-all -o=json '[.]' "${rendered_file}" | python3 -c '
+import json, sys
+docs = [d for d in json.load(sys.stdin) if d]
+def workload(kind, component):
+    match, = (d for d in docs if d["kind"] == kind and
+              d["metadata"]["labels"]["app.kubernetes.io/component"] == component)
+    return match
+mds = workload("Deployment", "geneva-mds")
+collector = workload("DaemonSet", "geneva-collector")
+policy = workload("NetworkPolicy", "geneva-mds")
+assert sorted(t["key"] for t in collector["spec"]["template"]["spec"]["tolerations"]) == ["custom-controller", "custom-node", "extra"]
+assert mds["spec"]["replicas"] == 2
+for w in (collector, mds):
+    pod = w["spec"]["template"]["spec"]
+    assert all(v["emptyDir"].get("sizeLimit") for v in pod["volumes"] if "emptyDir" in v)
+    for c in pod["containers"]:
+        if c["name"] != "addon-token-adapter":
+            assert all(c["resources"][k]["ephemeral-storage"] for k in ("requests", "limits"))
+mdsd, = (c for c in mds["spec"]["template"]["spec"]["containers"] if c["name"] == "mdsd")
+assert mdsd["securityContext"] == {"allowPrivilegeEscalation": False, "capabilities": {"drop": ["ALL"]}}
+spread, = mds["spec"]["template"]["spec"]["topologySpreadConstraints"]
+assert spread["labelSelector"] == mds["spec"]["selector"] and spread["topologyKey"] == "kubernetes.io/hostname"
+assert policy["metadata"]["namespace"] == collector["metadata"]["namespace"] == mds["metadata"]["namespace"]
+assert policy["spec"]["policyTypes"] == ["Ingress"]
+assert policy["spec"]["podSelector"] == mds["spec"]["selector"]
+assert policy["spec"]["ingress"] == [{
+    "from": [{"podSelector": collector["spec"]["selector"]}],
+    "ports": [{"port": 18130, "protocol": "TCP"}],
+}]
+'; then
+    echo "ERROR: Geneva placement, storage limits, MDSD hardening or namespace-local Forward policy mismatch"
+    return 1
+  fi
+
+  if ! helm template chart-test "${chart_dir}" --namespace azurelustre-system \
+    --values "${values_file}" \
+    --set "logging.geneva.replicas=0" --set-string "logging.geneva.configVersion=" \
+    > "${rendered_file}"; then
+    echo "ERROR: default logging-disabled render failed"
+    return 1
+  fi
+  if grep -q '^# Source: .*/templates/geneva-' "${rendered_file}"; then
+    echo "ERROR: Geneva resources rendered while logging is disabled"
+    return 1
+  fi
+
+  if ! helm template chart-test "${chart_dir}" --namespace azurelustre-system \
+    --values "${values_file}" --set "logging.enabled=true" --set "rbac.create=false" \
+    > "${rendered_file}"; then
+    echo "ERROR: Geneva render failed with preprovisioned RBAC"
+    return 1
+  fi
+  if ! yq eval-all --exit-status '
+    [select(.apiVersion == "rbac.authorization.k8s.io/v1")] | length == 0
+  ' "${rendered_file}" > /dev/null; then
+    echo "ERROR: RBAC resources rendered with rbac.create=false"
+    return 1
+  fi
+  if ! yq eval-all --exit-status '
+    [select(.kind == "ServiceAccount"
+      and (.metadata.labels."app.kubernetes.io/component" == "geneva-collector"
+        or .metadata.labels."app.kubernetes.io/component" == "geneva-mds"))
+      | .metadata.name]
+    | sort | join(",") == "geneva-chart-test-geneva-collector,geneva-chart-test-geneva-mds"
+  ' "${rendered_file}" > /dev/null; then
+    echo "ERROR: Geneva ServiceAccounts must still render with preprovisioned RBAC"
+    return 1
+  fi
+
+  for missing_metadata in Azure.Extension.ResourceId Azure.Cluster.ResourceId; do
+    if helm template chart-test "${chart_dir}" --namespace azurelustre-system \
+      --values "${values_file}" --set "logging.enabled=true" \
+      --set-string "${missing_metadata}=" \
+      > "${rendered_file}" 2> "${metadata_error_file}"; then
+      echo "ERROR: Geneva render accepted missing ${missing_metadata}"
+      return 1
+    fi
+    if ! grep -Fq "${missing_metadata}" "${metadata_error_file}"; then
+      echo "ERROR: Geneva render failed for an unexpected reason without ${missing_metadata}:"
+      cat "${metadata_error_file}"
+      return 1
+    fi
+  done
+
+  for namespace in azurelustre-system azurelustre-system-another-installation; do
+    if ! helm template chart-test "${chart_dir}" --namespace "${namespace}" \
+      --values "${values_file}" --set "logging.enabled=true" > "${rendered_file}"; then
+      echo "ERROR: Geneva render failed in ${namespace}"
+      return 1
+    fi
+
+    # shellcheck disable=SC2016 # Kubernetes expands these literal env references, not this shell.
+    if ! GENEVA_ROLE="${expected_role}" yq eval-all --exit-status '
+      [select(.kind == "Deployment" and .metadata.labels."app.kubernetes.io/component" == "geneva-mds")
+        | .spec.template.spec.containers[] | select(.name == "mdsd")
+        | .env | map({"key": .name, "value": .}) | from_entries]
+      | [
+          (length == 1),
+          (.[0].TENANT.value == "00000000-0000-0000-0000-000000000001"),
+          (.[0].MONITORING_TENANT.value == .[0].TENANT.value),
+          (.[0].ROLE.value == strenv(GENEVA_ROLE)),
+          (.[0].MONITORING_ROLE.value == .[0].ROLE.value),
+          (.[0].GENEVA_POD_NAMESPACE.valueFrom.fieldRef.fieldPath == "metadata.namespace"),
+          (.[0].GENEVA_POD_NAME.valueFrom.fieldRef.fieldPath == "metadata.name"),
+          (.[0].ROLEINSTANCE.value == "$(GENEVA_POD_NAMESPACE).$(GENEVA_POD_NAME)"),
+          (.[0].MONITORING_ROLE_INSTANCE.value == "$(ROLEINSTANCE)")
+        ] | all
+    ' "${rendered_file}" > /dev/null; then
+      echo "ERROR: Geneva identity must use subscription, underscore-separated cluster ID, and namespace-qualified exporter (${namespace})"
+      return 1
+    fi
+
+    collector_config=$(yq eval 'select(.kind == "ConfigMap" and .metadata.labels."app.kubernetes.io/component" == "geneva-collector") | .data."fluent-bit.conf"' "${rendered_file}")
+    if [[ "$(awk '$1 == "Add" && $2 == "ClusterResourceId" { print $3 }' <<<"${collector_config}")" != "\"${cluster_resource_id}\"" \
+      || "$(awk '$1 == "Add" && $2 == "ExtensionResourceId" { print $3 }' <<<"${collector_config}")" != "\"${extension_resource_id}\"" ]]; then
+      echo "ERROR: Geneva records must contain the injected cluster and extension resource IDs (${namespace})"
+      return 1
+    fi
+    for metadata_field in ClusterResourceId ExtensionResourceId Node NamespaceName PodName ContainerName; do
+      if ! grep -Eq "^[[:space:]]*Allowlist_key[[:space:]]+${metadata_field}$" <<<"${collector_config}"; then
+        echo "ERROR: Geneva payload allow-list is missing ${metadata_field} (${namespace})"
+        return 1
+      fi
+    done
+
+    if ! GENEVA_NAMESPACE="${namespace}" yq eval-all --exit-status '
+      [select(.apiVersion == "rbac.authorization.k8s.io/v1"
+        and .metadata.labels."app.kubernetes.io/component" == "geneva-collector")]
+      | sort_by(.kind)
+      | [
+          (length == 2),
+          (.[0].kind == "Role"),
+          (.[0].metadata.name == "geneva-chart-test-geneva-collector"),
+          (.[0].metadata.namespace == strenv(GENEVA_NAMESPACE)),
+          (.[0].rules | length == 1),
+          (.[0].rules[0] | keys | sort | join(",") == "apiGroups,resources,verbs"),
+          (.[0].rules[0].apiGroups | length == 1),
+          (.[0].rules[0].apiGroups[0] == ""),
+          (.[0].rules[0].resources | join(",") == "pods"),
+          (.[0].rules[0].verbs | sort | join(",") == "get,list,watch"),
+          (.[1].kind == "RoleBinding"),
+          (.[1].metadata.name == "geneva-chart-test-geneva-collector"),
+          (.[1].metadata.namespace == strenv(GENEVA_NAMESPACE)),
+          (.[1].roleRef.apiGroup == "rbac.authorization.k8s.io"),
+          (.[1].roleRef.kind == "Role"),
+          (.[1].roleRef.name == .[0].metadata.name),
+          (.[1].subjects | length == 1),
+          (.[1].subjects[0].kind == "ServiceAccount"),
+          (.[1].subjects[0].name == "geneva-chart-test-geneva-collector"),
+          (.[1].subjects[0].namespace == strenv(GENEVA_NAMESPACE))
+        ] | all
+    ' "${rendered_file}" > /dev/null; then
+      echo "ERROR: Geneva collector RBAC must remain namespace-local pod reads (${namespace})"
+      return 1
+    fi
+
+    if ! GENEVA_NAMESPACE="${namespace}" \
+      GENEVA_TOKEN_RBAC_NAME="${namespace}.geneva-chart-test-geneva-token" \
+      yq eval-all --exit-status '
+        [select(.apiVersion == "rbac.authorization.k8s.io/v1"
+          and .metadata.labels."app.kubernetes.io/component" == "geneva-mds")]
+        | sort_by(.kind)
+        | [
+            (length == 2),
+            (.[0].kind == "ClusterRole"),
+            (.[0].metadata.name == strenv(GENEVA_TOKEN_RBAC_NAME)),
+            (.[0].metadata | has("namespace") | not),
+            (.[0].aggregationRule == null),
+            (.[0].rules | length == 1),
+            (.[0].rules[0] | keys | sort | join(",") == "apiGroups,resourceNames,resources,verbs"),
+            (.[0].rules[0].apiGroups | length == 1),
+            (.[0].rules[0].apiGroups[0] == ""),
+            (.[0].rules[0].resources | join(",") == "secrets"),
+            (.[0].rules[0].resourceNames | join(",") == "extensions-aad-msi-token"),
+            (.[0].rules[0].verbs | sort | join(",") == "get,watch"),
+            (.[1].kind == "ClusterRoleBinding"),
+            (.[1].metadata.name == strenv(GENEVA_TOKEN_RBAC_NAME)),
+            (.[1].metadata | has("namespace") | not),
+            (.[1].roleRef.apiGroup == "rbac.authorization.k8s.io"),
+            (.[1].roleRef.kind == "ClusterRole"),
+            (.[1].roleRef.name == .[0].metadata.name),
+            (.[1].subjects | length == 1),
+            (.[1].subjects[0].kind == "ServiceAccount"),
+            (.[1].subjects[0].name == "geneva-chart-test-geneva-mds"),
+            (.[1].subjects[0].namespace == strenv(GENEVA_NAMESPACE))
+          ] | all
+      ' "${rendered_file}" > /dev/null; then
+      echo "ERROR: Geneva token RBAC must grant only named-Secret get/watch to MDSD with namespace-qualified names (${namespace})"
+      return 1
+    fi
+  done
+
+  local identity_group unicode_role="${expected_role/resourcegroups_test/resourcegroups_rg--}"
+  for identity_case in canonicalized different-cluster parentheses unicode-upper unicode-lower unicode-other; do
+    identity_resource_id="${cluster_resource_id^^}/"
+    identity_extension_id="${extension_resource_id}"
+    expected_identity_role="${expected_role}"
+    if [[ "${identity_case}" != "canonicalized" ]]; then
+      # UTF-8 escapes keep this script ASCII. Helm lowercases U+00D6 to U+00F6,
+      # so both spellings share one hashed role; U+00FC must hash differently.
+      case "${identity_case}" in
+        parentheses) identity_group='sample(qa)' ;;
+        unicode-upper) identity_group=$'rg-\xc3\x96' ;;
+        unicode-lower) identity_group=$'rg-\xc3\xb6' ;;
+        unicode-other) identity_group=$'rg-\xc3\xbc' ;;
+        *) identity_group="" ;;
+      esac
+      if [[ -n "${identity_group}" ]]; then
+        identity_resource_id=${cluster_resource_id/resourceGroups\/test/resourceGroups\/${identity_group}}
+      else
+        identity_resource_id="${cluster_resource_id}-other"
+      fi
+      identity_extension_id="${identity_resource_id}${extension_resource_id#"${cluster_resource_id}"}"
+      case "${identity_case}" in
+        unicode-upper | unicode-lower) expected_identity_role="${unicode_role}.096d56db52d4" ;;
+        unicode-other) expected_identity_role="${unicode_role}.8d445e88442f" ;;
+        *)
+          expected_identity_role="${identity_resource_id,,}"
+          expected_identity_role="${expected_identity_role//\//_}"
+          ;;
+      esac
+    fi
+    if ! helm template chart-test "${chart_dir}" --namespace azurelustre-system \
+      --values "${values_file}" --set "logging.enabled=true" \
+      --set-string "Azure.Cluster.ResourceId=${identity_resource_id}" \
+      --set-string "Azure.Extension.ResourceId=${identity_extension_id}" \
+      --set-string "Azure.Extension.Name=" > "${rendered_file}"; then
+      echo "ERROR: Geneva render failed for ${identity_case}"
+      return 1
+    fi
+    if ! GENEVA_ROLE="${expected_identity_role}" GENEVA_RESOURCE_ID="${identity_resource_id}" \
+      yq eval-all --exit-status '
+      [select(.kind == "Deployment" and .metadata.labels."app.kubernetes.io/component" == "geneva-mds")
+        | .spec.template.spec.containers[] | select(.name == "mdsd")
+        | .env | map({"key": .name, "value": .}) | from_entries]
+      | [
+          (length == 1),
+          (.[0].TENANT.value == "00000000-0000-0000-0000-000000000001"),
+          (.[0].ROLE.value == strenv(GENEVA_ROLE)),
+          (.[0].customResourceId.value == strenv(GENEVA_RESOURCE_ID))
+        ] | all
+    ' "${rendered_file}" > /dev/null; then
+      echo "ERROR: Geneva cluster identity mismatch for ${identity_case}"
+      return 1
+    fi
+    collector_config=$(yq eval 'select(.kind == "ConfigMap" and .metadata.labels."app.kubernetes.io/component" == "geneva-collector") | .data."fluent-bit.conf"' "${rendered_file}")
+    if [[ "$(awk '$1 == "Add" && $2 == "ClusterResourceId" { print $3 }' <<<"${collector_config}")" != "\"${identity_resource_id}\"" \
+      || "$(awk '$1 == "Add" && $2 == "ExtensionResourceId" { print $3 }' <<<"${collector_config}")" != "\"${identity_extension_id}\"" ]]; then
+      echo "ERROR: Role normalization must not alter record resource IDs (${identity_case})"
+      return 1
+    fi
+  done
+
+  for identity_resource_id in /subscriptions/test "${cluster_resource_id}/invalid"; do
+    if helm template chart-test "${chart_dir}" --namespace azurelustre-system \
+      --values "${values_file}" --set "logging.enabled=true" \
+      --set-string "Azure.Cluster.ResourceId=${identity_resource_id}" \
+      > "${rendered_file}" 2> "${metadata_error_file}"; then
+      echo "ERROR: Geneva render accepted malformed cluster ARM ID"
+      return 1
+    fi
+    if ! grep -Fq "Azure.Cluster.ResourceId must be" "${metadata_error_file}"; then
+      echo "ERROR: Unexpected failure for malformed cluster ARM ID:"
+      cat "${metadata_error_file}"
+      return 1
+    fi
+  done
+
+  for dimension_override in "logging.geneva.tenant=other-subscription" \
+    "logging.geneva.role=${cluster_resource_id}" "logging.geneva.role=unqualified-role"; do
+    if helm template chart-test "${chart_dir}" --namespace azurelustre-system \
+      --values "${values_file}" --set "logging.enabled=true" \
+      --set-string "${dimension_override}" \
+      > "${rendered_file}" 2> "${metadata_error_file}"; then
+      echo "ERROR: Geneva accepted an override of the required dimension mapping (${dimension_override})"
+      return 1
+    fi
+    if ! grep -Fq "${dimension_override%%=*} must match" "${metadata_error_file}"; then
+      echo "ERROR: Unexpected failure for a conflicting Geneva dimension:"
+      cat "${metadata_error_file}"
+      return 1
+    fi
+  done
+
+  if ! helm template chart-test "${chart_dir}" --namespace azurelustre-system \
+    --values "${values_file}" --set "logging.enabled=true" \
+    --set-string "Azure.Extension.Name=" --set-string "Azure.Extension.ResourceId=" \
+    --set-string "logging.geneva.tenant=00000000-0000-0000-0000-000000000001" \
+    --set-string "logging.geneva.role=${expected_role}" \
+    --set-string "logging.geneva.extensionResourceId=${extension_resource_id}" \
+    > "${rendered_file}"; then
+    echo "ERROR: Geneva rejected matching dimensions and an explicit extension ID"
+    return 1
+  fi
+  if ! GENEVA_ROLE="${expected_role}" yq eval-all --exit-status '
+    [select(.kind == "Deployment" and .metadata.labels."app.kubernetes.io/component" == "geneva-mds")
+      | .spec.template.spec.containers[] | select(.name == "mdsd")
+      | .env | map({"key": .name, "value": .}) | from_entries]
+    | [
+        (length == 1),
+        (.[0].TENANT.value == "00000000-0000-0000-0000-000000000001"),
+        (.[0].MONITORING_TENANT.value == .[0].TENANT.value),
+        (.[0].ROLE.value == strenv(GENEVA_ROLE)),
+        (.[0].MONITORING_ROLE.value == .[0].ROLE.value)
+      ] | all
+  ' "${rendered_file}" > /dev/null; then
+    echo "ERROR: Explicit matching dimensions changed the Geneva identity"
+    return 1
+  fi
+  collector_config=$(yq eval 'select(.kind == "ConfigMap" and .metadata.labels."app.kubernetes.io/component" == "geneva-collector") | .data."fluent-bit.conf"' "${rendered_file}")
+  if [[ "$(awk '$1 == "Add" && $2 == "ExtensionResourceId" { print $3 }' <<<"${collector_config}")" != "\"${extension_resource_id}\"" ]]; then
+    echo "ERROR: Explicit Geneva extension resource ID override was not preserved"
+    return 1
+  fi
+
+  # Dimension overrides differing only in case resolve to the canonical identity.
+  identity_resource_id=${cluster_resource_id/00000000-0000-0000-0000-000000000001/0000000A-0000-0000-0000-00000000000B}
+  expected_identity_role="${identity_resource_id,,}"
+  expected_identity_role="${expected_identity_role//\//_}"
+  if ! helm template chart-test "${chart_dir}" --namespace azurelustre-system \
+    --values "${values_file}" --set "logging.enabled=true" \
+    --set-string "Azure.Cluster.ResourceId=${identity_resource_id}" \
+    --set-string "Azure.Extension.ResourceId=${identity_resource_id}${extension_resource_id#"${cluster_resource_id}"}" \
+    --set-string "logging.geneva.tenant=0000000A-0000-0000-0000-00000000000B" \
+    --set-string "logging.geneva.role=${identity_resource_id//\//_}" \
+    > "${rendered_file}"; then
+    echo "ERROR: Geneva rejected dimension overrides that differ only in case"
+    return 1
+  fi
+  if ! GENEVA_ROLE="${expected_identity_role}" yq eval-all --exit-status '
+    [select(.kind == "Deployment" and .metadata.labels."app.kubernetes.io/component" == "geneva-mds")
+      | .spec.template.spec.containers[] | select(.name == "mdsd")
+      | .env | map({"key": .name, "value": .}) | from_entries]
+    | [
+        (length == 1),
+        (.[0].TENANT.value == "0000000a-0000-0000-0000-00000000000b"),
+        (.[0].ROLE.value == strenv(GENEVA_ROLE))
+      ] | all
+  ' "${rendered_file}" > /dev/null; then
+    echo "ERROR: Case-only Geneva dimension overrides must render the canonical lowercase identity"
+    return 1
+  fi
+
+  printf -v long_release 'r%.0s' {1..53}
+  printf -v long_fullname 'n%.0s' {1..63}
+  namespace=geneva-chart-namespace
+  for scenario in standard truncation long-release long-fullname dotted-release numeric-release; do
+    release_name=chart-test
+    fullname_override=geneva-chart-test
+    case "${scenario}" in
+      standard) ;;
+      truncation)
+        release_name=azurelustre-extension
+        fullname_override=""
+        ;;
+      long-release)
+        release_name="${long_release}"
+        fullname_override=""
+        ;;
+      long-fullname)
+        fullname_override="${long_fullname}"
+        ;;
+      dotted-release)
+        release_name=team.csi
+        fullname_override=""
+        ;;
+      numeric-release)
+        release_name=2csi
+        fullname_override=""
+        ;;
+      *)
+        echo "ERROR: Unknown Geneva naming scenario: ${scenario}"
+        return 1
+        ;;
+    esac
+    if ! helm template "${release_name}" "${chart_dir}" --namespace "${namespace}" \
+      --values "${values_file}" --set "logging.enabled=true" --set-string "Azure.Cluster.Cloud=AzurePublicCloud" \
+      --set-string "fullnameOverride=${fullname_override}" > "${rendered_file}"; then
+      echo "ERROR: Geneva render failed for ${scenario}"
+      return 1
+    fi
+
+    service_name=$(yq eval 'select(.kind == "Service" and .metadata.labels."app.kubernetes.io/component" == "geneva-mds") | .metadata.name' "${rendered_file}")
+    deployment_name=$(yq eval 'select(.kind == "Deployment" and .metadata.labels."app.kubernetes.io/component" == "geneva-mds") | .metadata.name' "${rendered_file}")
+    collector_config=$(yq eval 'select(.kind == "ConfigMap" and .metadata.labels."app.kubernetes.io/component" == "geneva-collector") | .data."fluent-bit.conf"' "${rendered_file}")
+    forward_host=$(awk '$1 == "Host" { print $2 }' <<<"${collector_config}")
+    if [[ ! "${service_name}" =~ ^[a-z][a-z0-9-]*$ || ${#service_name} -gt 63 \
+      || "${service_name}" != *-geneva-mds \
+      || "${deployment_name}" != "${service_name}" \
+      || "${forward_host}" != "${service_name}.${namespace}.svc.cluster.local" ]]; then
+      echo "ERROR: Geneva Service names and references must agree and fit in 63 characters (${scenario})"
+      return 1
+    fi
+    if [[ "${scenario}" == "standard" && "${service_name}" != "geneva-chart-test-geneva-mds" ]]; then
+      echo "ERROR: Existing short Geneva Service names must remain unchanged"
+      return 1
+    fi
+
+    if ! python3 hack/verify-geneva-sources.py "${rendered_file}" "${scenario}"; then
+      echo "ERROR: Geneva source selection failed (${scenario})"
+      return 1
+    fi
+    if grep -Eq '^[[:space:]]*(Exclude_Path|Multiline|Parser_Firstline|Parsers_File)[[:space:]]' <<<"${collector_config}" \
+      || ! grep -Eq '^[[:space:]]*Labels[[:space:]]+On$' <<<"${collector_config}" \
+      || ! grep -Eq '^[[:space:]]*multiline\.parser[[:space:]]+cri$' <<<"${collector_config}" \
+      || ! grep -Eq '^[[:space:]]*Merge_Log[[:space:]]+Off$' <<<"${collector_config}" \
+      || ! grep -Eq '^[[:space:]]*DB[[:space:]]+/tmp/azurelustre-tail\.db$' <<<"${collector_config}" \
+      || ! grep -Eq '^[[:space:]]*DB\.Compare_Filename[[:space:]]+On$' <<<"${collector_config}"; then
+      echo "ERROR: Geneva collector must retain scoped inputs, Kubernetes labels, CRI parsing, and tail checkpoints (${scenario})"
+      return 1
+    fi
+    if ! yq eval-all --exit-status '
+      [select(.kind == "DaemonSet"
+        and .metadata.labels."app.kubernetes.io/component" == "geneva-collector")]
+      | [
+          (length == 1),
+          ([.[0].spec.template.spec.volumes[]
+            | select(.name == "tmp" and has("emptyDir"))] | length == 1),
+          ([.[0].spec.template.spec.containers[] | select(.name == "fluent-bit")
+            | .volumeMounts[]
+            | select(.name == "tmp" and .mountPath == "/tmp" and .readOnly != true)]
+            | length == 1)
+        ] | all
+    ' "${rendered_file}" > /dev/null; then
+      echo "ERROR: Geneva tail checkpoints require a writable pod-lifetime emptyDir (${scenario})"
+      return 1
+    fi
+  done
+
+  mkdir "${package_dir}"
+  if ! helm package "${chart_dir}" --version "0.0.0-geneva-checksum-test" \
+    --destination "${package_dir}" > /dev/null \
+    || ! helm template chart-test "${chart_dir}" --namespace azurelustre-system \
+      --values "${values_file}" --set "logging.enabled=true" > "${baseline_file}" \
+    || ! helm template chart-test "${package_dir}/azurelustre-csi-driver-0.0.0-geneva-checksum-test.tgz" \
+      --namespace azurelustre-system --values "${values_file}" \
+      --set "logging.enabled=true" > "${version_file}"; then
+    echo "ERROR: Could not render the Geneva chart-version-only comparison"
+    return 1
+  fi
+  for rendered_file in "${baseline_file}" "${version_file}"; do
+    if ! yq eval-all --exit-status '
+      [select(.metadata.labels."app.kubernetes.io/component" == "geneva-collector"
+        or .metadata.labels."app.kubernetes.io/component" == "geneva-mds")]
+      | [
+          ([.[] | select(.kind == "DaemonSet" or .kind == "Deployment")] | length == 2),
+          ([.[] | select(.metadata.annotations."helm.sh/hook" != null)] | length == 0)
+        ] | all
+    ' "${rendered_file}" > /dev/null; then
+      echo "ERROR: Geneva must render ordinary collector/exporter workloads, not hooks"
+      return 1
+    fi
+    yq eval '
+      select(.kind == "ConfigMap" and .metadata.labels."app.kubernetes.io/component" == "geneva-collector")
+      | .data | sort_keys(..)
+    ' "${rendered_file}" > "${rendered_file}.data"
+    yq eval '
+      select((.kind == "DaemonSet" or .kind == "Deployment")
+        and (.metadata.labels."app.kubernetes.io/component" == "geneva-collector"
+          or .metadata.labels."app.kubernetes.io/component" == "geneva-mds"))
+      | .spec.template | sort_keys(..)
+    ' "${rendered_file}" > "${rendered_file}.pods"
+  done
+  if ! cmp -s "${baseline_file}.data" "${version_file}.data" \
+    || ! cmp -s "${baseline_file}.pods" "${version_file}.pods"; then
+    echo "ERROR: A chart-version-only change must preserve Geneva configuration and Pod templates"
+    return 1
+  fi
+  if ! helm template chart-test "${chart_dir}" --namespace azurelustre-system \
+    --values "${values_file}" --set "logging.enabled=true" \
+    --set "logging.geneva.source=checksum-change" > "${changed_file}"; then
+    echo "ERROR: Could not render a genuine collector configuration change"
+    return 1
+  fi
+  base_checksum=$(yq eval 'select(.kind == "DaemonSet" and .metadata.labels."app.kubernetes.io/component" == "geneva-collector") | .spec.template.metadata.annotations."checksum/config"' "${baseline_file}")
+  changed_checksum=$(yq eval 'select(.kind == "DaemonSet" and .metadata.labels."app.kubernetes.io/component" == "geneva-collector") | .spec.template.metadata.annotations."checksum/config"' "${changed_file}")
+  if [[ -z "${base_checksum}" || "${base_checksum}" == null || "${base_checksum}" == "${changed_checksum}" ]]; then
+    echo "ERROR: A genuine collector configuration change must update its rollout checksum"
+    return 1
+  fi
+
+  echo "Geneva cloud gates, identity, raw resource IDs, RBAC, checkpoints, and rollout stability render correctly"
+}
+
 check_helm_lint() {
   # Run `helm lint` on the chart source.  Lint is the most fundamental
   # source-side check — if it fails, the rendering/diff work below is
@@ -838,6 +1486,11 @@ else
   if ! check_workload_identity "${version}"; then
     issues_found=true
     failures+=("Workload identity configuration check (version: ${version})")
+  fi
+
+  if ! check_geneva_logging "${version}"; then
+    issues_found=true
+    failures+=("Geneva configuration check (version: ${version})")
   fi
 fi
 

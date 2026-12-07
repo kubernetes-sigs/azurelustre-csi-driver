@@ -27,7 +27,7 @@ cd "${PKG_ROOT}"
 "${PKG_ROOT}"/hack/verify-boilerplate.sh
 "${PKG_ROOT}"/hack/verify-shellcheck.sh
 "${PKG_ROOT}"/hack/verify-markdownlint.sh
-"${PKG_ROOT}"/hack/verify-helm-chart-files.sh
+VERIFY_GENEVA_RUNTIME=1 "${PKG_ROOT}"/hack/verify-helm-chart-files.sh
 "${PKG_ROOT}"/hack/verify-predelete-guard.sh
 "${PKG_ROOT}"/hack/verify-codespell.sh
 "${PKG_ROOT}"/hack/verify-spelling.sh

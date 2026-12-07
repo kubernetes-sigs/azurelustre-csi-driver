@@ -1,0 +1,20 @@
+{{- if include "azurelustre.genevaEnabled" . }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "azurelustre.genevaMdsServiceName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/component: geneva-mds
+    {{- include "azurelustre.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/component: geneva-mds
+    {{- include "azurelustre.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: mds-forward-tcp
+      port: {{ .Values.logging.geneva.fluentForwardPort }}
+      targetPort: mds-forward-tcp
+      protocol: TCP
+{{- end }}

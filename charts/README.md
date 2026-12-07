@@ -302,6 +302,35 @@ driver image family when it packages a chart:
 | `paths.osRelease` | Host OS release file | `/etc/os-release` |
 | `imagePullSecrets` | Image pull secrets array | `[]` |
 
+### Logs-only Geneva extension integration
+
+Standalone Helm defaults to logging **off** and selects no destination. The
+managed publisher adds `files/geneva-profile` to its package: `test` for dev
+and preview prereleases, `production` for a stable release. The chart reads
+the account, namespace, GCS revision and shared telemetry image pins from
+[files/geneva.yaml](latest/azurelustre-csi-driver/files/geneva.yaml), not a
+customer-settable profile. A missing revision blocks the selected route.
+Managed logging defaults on only in Azure public cloud; `logging.enabled=false`
+opts out. Sovereign, unknown and missing clouds remain off even with explicit
+opt-in. Authentication requires the real AKS identity adapter.
+
+Fluent Bit runs separately from CSI and reads only approved CSI container logs.
+It forwards [cataloged events](latest/azurelustre-csi-driver/files/geneva-messages.lua)
+as constant text with numeric severity, source metadata and whole-second CRI
+event time. It does not export raw arguments, paths or CSI request/response
+bodies. A separate MDSD Deployment exports the records; no telemetry container
+runs inside a CSI pod. Helm still waits for both CSI and telemetry readiness.
+
+The collector reads pod metadata in the release namespace. Only the exporter
+gets `get/watch` on the specifically named `extensions-aad-msi-token` Secret
+across namespaces. With `rbac.create` set to the YAML boolean `false`, the
+grants must be preprovisioned for the chart-created `<fullname>-geneva-collector`
+and `<fullname>-geneva-mds` ServiceAccounts.
+The internal Forward Service is restricted by NetworkPolicy and requires an
+enforcing CNI; the policy does not encrypt traffic. Tail checkpoints and
+exporter scratch use bounded pod-local storage. Delivery is best effort:
+restarts may lose queued records, and replacing a collector may replay files.
+
 For full parameter set see `charts/latest/azurelustre-csi-driver/values.yaml`.
 
 For development details see repository root `README.md` and docs in `docs/`.
