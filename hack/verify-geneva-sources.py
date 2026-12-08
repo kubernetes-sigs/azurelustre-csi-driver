@@ -29,8 +29,19 @@ from pathlib import Path
 
 def run_filters(data, image, records, metadata):
     # Replace live Kubernetes enrichment and the remote receiver. Keep the
-    # real source filters, tag rewrite and Forward serialization.
+    # real tail input settings, source filters, tag rewrite and Forward
+    # serialization.
     sections = re.split(r"(?m)(?=^\[)", data["fluent-bit.conf"])
+    tail = next(
+        s
+        for s in sections
+        if s.startswith("[INPUT]") and re.search(r"(?m)^\s*Name\s+tail$", s)
+    )
+    # Point the chart's tail input at the CRI fixture. The container is
+    # read-only, so leave out the offset database.
+    tail = re.sub(r"(?m)^[ \t]*DB(\.\S+)?[ \t].*\n", "", tail)
+    tail = re.sub(r"(?m)^([ \t]*Tag[ \t]+).+$", r"\g<1>kube.cri", tail)
+    tail = re.sub(r"(?m)^([ \t]*Path[ \t]+).+$", r"\g<1>/test/cri.log", tail)
     filters = [
         s
         for s in sections
@@ -71,12 +82,12 @@ def run_filters(data, image, records, metadata):
             "    Time_Format %Y-%m-%dT%H:%M:%S.%L%z\n"
         )
         (root / "sources.conf").write_text(
-            "[SERVICE]\n    Flush 1\n    Grace 3\n    Parsers_File /test/parsers.conf\n"
+            "[SERVICE]\n    Flush 1\n    Grace 3\n    Log_Level error\n"
+            "    Parsers_File /test/parsers.conf\n"
             "[INPUT]\n    Name tail\n    Tag kube.test\n    Path /test/records\n"
             "    Parser fixture\n    Read_from_Head On\n"
-            "[INPUT]\n    Name tail\n    Tag kube.cri\n    Path /test/cri.log\n"
-            "    multiline.parser cri\n    Read_from_Head On\n"
-            "[FILTER]\n    Name lua\n    Match kube.cri\n    Script /test/enrich.lua\n    Call enrich\n"
+            + tail
+            + "[FILTER]\n    Name lua\n    Match kube.cri\n    Script /test/enrich.lua\n    Call enrich\n"
             "[INPUT]\n    Name fluentbit_metrics\n    Tag counters\n    Scrape_Interval 1\n"
             f"[INPUT]\n    Name forward\n    Listen 127.0.0.1\n    Port {port}\n    Tag_Prefix received.\n"
             "[OUTPUT]\n    Name stdout\n    Match counters\n"
