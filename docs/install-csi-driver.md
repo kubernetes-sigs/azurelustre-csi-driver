@@ -37,11 +37,11 @@ helm install azurelustre --wait \
 
 For permanent removal, follow the [safe teardown
 procedure](../charts/README.md#safe-teardown-procedure): stop consumers and
-provisioning, decide which data must survive, and complete volume cleanup while
+provisioning, decide which data must survive, and remove the PVs and PVCs while
 the driver is still running. Deleting a dynamically provisioned PVC with a
 `Delete` reclaim policy can delete its backing AMLFS filesystem and data.
 For a version change that preserves volumes, use the update guidance above
-instead; do not run permanent-removal volume cleanup.
+instead; do not remove PVs or PVCs.
 
 ```shell
 helm uninstall azurelustre -n kube-system
@@ -51,7 +51,8 @@ See [guard requirements](../charts/README.md#scope-and-prerequisites)
 and [blocked-uninstall recovery](../charts/README.md#troubleshoot-a-blocked-uninstall).
 
 The stock chart removes driver resources, not application PVs, PVCs, or backing
-filesystems. The preceding volume-cleanup steps are separate from Helm uninstall.
+filesystems. The preceding PV and PVC removal steps are separate from Helm
+uninstall.
 
 > [!IMPORTANT]
 > **Migrating from a `kubectl` install to Helm.** A normal Helm installation
@@ -163,18 +164,18 @@ for source selection and custom-entrypoint options.
     If the installation uses a custom entrypoint or edited manifests, stop
     before removing the driver. Preserve the custom scripts, ConfigMaps, and
     manifest changes, and contact Microsoft Support for a compatible replacement
-    plan. The cleanup script deletes the custom-entrypoint ConfigMap, and stock
+    plan. The uninstall script deletes the custom-entrypoint ConfigMap, and stock
     reinstallation does not restore it. Do not assume an older custom entrypoint
     is compatible with v0.7.0.
 
-    Remove the old driver with the v0.6.0 cleanup script, which includes legacy
-    DaemonSet and RBAC cleanup:
+    Remove the old driver with the v0.6.0 uninstall script, which also removes
+    the legacy DaemonSets and RBAC resources:
 
     ```shell
     (
       set -e
-      git clone --branch v0.6.0 --depth 1 https://github.com/kubernetes-sigs/azurelustre-csi-driver.git azurelustre-csi-driver-v0.6.0-cleanup
-      cd azurelustre-csi-driver-v0.6.0-cleanup
+      git clone --branch v0.6.0 --depth 1 https://github.com/kubernetes-sigs/azurelustre-csi-driver.git azurelustre-csi-driver-v0.6.0-uninstall
+      cd azurelustre-csi-driver-v0.6.0-uninstall
       ./deploy/uninstall-driver.sh
       kubectl delete daemonset csi-azurelustre-node -n kube-system --ignore-not-found --wait=true
     )
@@ -195,11 +196,11 @@ for source selection and custom-entrypoint options.
     > [!IMPORTANT]
     > The v0.4.0 Jammy and Noble DaemonSets have immutable selectors that differ
     > from v0.6.0 and v0.7.0. Applying the new manifests over them fails with
-    > `spec.selector: field is immutable`. The cleanup above removes
+    > `spec.selector: field is immutable`. The uninstall above removes
     > `csi-azurelustre-node-jammy` and `csi-azurelustre-node-noble`; confirm both
     > are gone before installing the replacement, which recreates them.
     >
-    > Do not use this older cleanup script against an installation already
+    > Do not use this older uninstall script against an installation already
     > running v0.7.0. Its uninstall guard blocks while matching PVs remain.
     > If a guarded removal fails, stop and contact Microsoft Support rather
     > than deleting claims or bypassing the guard. Custom identities,
@@ -208,7 +209,7 @@ for source selection and custom-entrypoint options.
   - Uninstall:
 
     First follow the [safe teardown procedure](../charts/README.md#safe-teardown-procedure),
-    including data-retention decisions and completion of unmount/backend cleanup.
+    including data-retention decisions and completion of unmounts and backend deletion.
     Then run the uninstall script from the matching driver checkout:
 
     ```shell
@@ -218,7 +219,7 @@ for source selection and custom-entrypoint options.
     The script blocks removal while matching PVs exist or its API query fails.
     It cannot detect provisioning before a PV exists.
     It removes driver resources, not PVs, PVCs, or backing filesystems; the
-    preceding selected volume cleanup is a separate operation.
+    preceding PV and PVC removal is a separate operation.
     See [emergency bypasses](../charts/README.md#emergency-bypasses) for the
     distinct meanings and risks of the script's `--force`, Helm's `--no-hooks`,
     and Azure extension deletion.

@@ -65,16 +65,17 @@ Don't use Helm or script upgrade procedures for an extension-managed driver.
 > **Wait until the volumes are actually unmounted**: deleting a workload pod can
 > return before the kubelet finishes unmounting its volumes.
 >
-> Updating or replacing the driver is not storage cleanup. Keep the existing PVs,
+> Updating or replacing the driver doesn't remove storage. Keep the existing PVs,
 > PVCs, backing filesystems, and AKS cluster.
 
 ### Update a direct Helm release
 
-The steps below update an existing chart 0.6.0 Helm release to chart 0.7.0.
-The published charts retain the same resource names, selectors, CSI identity,
-and Lustre client defaults for the same release name, namespace, and default
-values. That comparison alone does not validate customized installations or
-other version transitions.
+The steps below upgrade an existing chart 0.6.0 Helm release to chart 0.7.0 in
+place. This is a supported upgrade for an installation that uses the default
+values. The published charts retain the same resource names, selectors, CSI
+identity, and Lustre client defaults for the same release name and namespace.
+For a customized installation or an upgrade from another version, review the
+differences first, and contact Microsoft Support if you need help.
 
 The Helm upgrade preserves existing PVs, PVCs, and backing filesystems with
 either `Delete` or `Retain`. No PV reclaim-policy change is required. Don't
@@ -122,12 +123,12 @@ cleanup. Verify the loaded version before resuming workloads; see
 [module cleanup and recovery](../docs/csi-debug.md#teardown-behavior-sigterm-and-termination).
 
 Microsoft Support is available if you need help with customized installations,
-a version transition outside this procedure, or an installation-method migration
+an upgrade from a version other than 0.6.0, or an installation-method migration
 outside the linked script-to-Helm procedure.
 
 If you need to replace a guarded v0.7.0 installation while preserving volumes,
-stop and contact Microsoft Support. Don't use permanent-removal cleanup as an
-upgrade shortcut or delete volumes to clear the uninstall guard.
+stop and contact Microsoft Support. Don't use the permanent-removal procedure as
+an upgrade shortcut or delete volumes to clear the uninstall guard.
 
 ### Update from a working copy (development)
 
@@ -143,7 +144,7 @@ and namespace:
 The working-copy chart is unreleased and defaults to the `latest` image. Review
 its templates, image/client values, and compatibility before use; it is not the
 published 0.7.0 chart merely because this checkout describes that release.
-This example does not establish a supported production transition or apply to
+This example is for development and testing. It doesn't apply to
 script-managed or extension-managed installations.
 
 ## Uninstall
@@ -167,11 +168,11 @@ the installed release's namespace and driver name:
 ### Safe teardown procedure
 
 For version changes that must preserve volumes, start with [Upgrade](#upgrade).
-The cleanup below is for permanent removal.
+The procedure below is for permanent removal.
 
 The stock chart contains driver resources, not application PVs or PVCs. Helm
 uninstall removes those driver resources, not the backing AMLFS filesystems.
-The volume-cleanup actions below are separate and can delete data according to
+The PV and PVC removal steps below are separate and can delete data according to
 the provisioning method and reclaim policy.
 
 For **static provisioning**, deleting a Kubernetes volume does not delete the
@@ -181,7 +182,7 @@ reclaim policy `Delete` can delete the provisioned AMLFS filesystem and its data
 
 1. **Stop provisioning and workloads.** Pause automation that recreates PVCs or
    pods. Wait for unmounts and in-flight provisioning to finish. Keep the driver
-   running until volume cleanup completes.
+   running until PV and PVC removal completes.
 
 2. **Check PVs and decide what data to keep.** This query lists matching PVs,
    their claims, reclaim policies, and phases:
@@ -200,7 +201,7 @@ reclaim policy `Delete` can delete the provisioned AMLFS filesystem and its data
    instructions](https://kubernetes.io/docs/tasks/administer-cluster/change-pv-reclaim-policy/).
    Changing the StorageClass alone does not update existing PVs.
 
-3. **Complete volume cleanup.** Delete only the selected PVCs. With `Delete`,
+3. **Remove the PVs and PVCs.** Delete only the selected PVCs. With `Delete`,
    wait for backend deletion and the PV to disappear; see [dynamic volume
    deletion](../docs/dynamic-provisioning.md#delete-the-volume). With `Retain`,
    save the filesystem mapping and delete the remaining PV object after its
@@ -209,7 +210,7 @@ reclaim policy `Delete` can delete the provisioned AMLFS filesystem and its data
    to reattach it later.
 
    Investigate stuck PV/PVC finalizers with the driver still installed; do not
-   strip them to force cleanup. Re-run the inventory query until it succeeds
+   strip them to force removal. Re-run the inventory query until it succeeds
    with no matching PVs.
 
 4. **Uninstall.** For a direct Helm installation:
@@ -288,7 +289,7 @@ owner's approval and complete all teardown checks manually first.
 `az k8s-extension delete --force` is **not** a Helm hook bypass; it can leave
 the release and driver workloads unmanaged.
 
-**Deleting AKS:** Complete volume cleanup while the driver is still running;
+**Deleting AKS:** Remove the PVs and PVCs while the driver is still running;
 the guard cannot block cluster deletion. Verify backing AMLFS resources
 separately, since filesystems outside the deleted resource groups can remain
 billable. `Retain` does not protect a filesystem from Azure resource-group deletion.
