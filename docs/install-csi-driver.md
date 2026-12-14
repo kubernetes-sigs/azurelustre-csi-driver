@@ -201,9 +201,11 @@ for source selection and custom-entrypoint options.
     > are gone before installing the replacement, which recreates them.
     >
     > Do not use this older uninstall script against an installation already
-    > running v0.7.0. Its uninstall guard blocks while matching PVs remain.
-    > If a guarded removal fails, stop and contact Microsoft Support rather
-    > than deleting claims or bypassing the guard. Custom identities,
+    > running v0.7.0. Scripts before v0.7.0 lack the volume check that v0.7.0
+    > added to its uninstall, so they can remove the driver while PVs still
+    > depend on it. If the v0.7.0 uninstall guard blocks removal, stop and
+    > contact Microsoft Support rather than deleting claims or bypassing the
+    > guard. Custom identities,
     > namespaces, and extension installations require their matching procedure.
 
   - Uninstall:
