@@ -67,6 +67,12 @@ Don't use Helm or script upgrade procedures for an extension-managed driver.
 >
 > Updating or replacing the driver doesn't remove storage. Keep the existing PVs,
 > PVCs, backing filesystems, and AKS cluster.
+>
+> Stopping workloads or scaling down a StatefulSet doesn't delete its PVCs by
+> default, so it doesn't delete the backing filesystems. Check any StatefulSet
+> `persistentVolumeClaimRetentionPolicy` first: if `whenScaled` or `whenDeleted`
+> is `Delete`, Kubernetes deletes the PVCs. For dynamically provisioned volumes
+> with reclaim policy `Delete`, that deletes the filesystem and its data.
 
 ### Update a direct Helm release
 
