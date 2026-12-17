@@ -1,0 +1,71 @@
+{{- if include "azurelustre.genevaEnabled" . }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "azurelustre.serviceAccountNameGenevaCollector" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/component: geneva-collector
+    {{- include "azurelustre.labels" . | nindent 4 }}
+{{- if .Values.rbac.create }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "azurelustre.fullname" . }}-geneva-collector
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/component: geneva-collector
+    {{- include "azurelustre.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "azurelustre.fullname" . }}-geneva-collector
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/component: geneva-collector
+    {{- include "azurelustre.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "azurelustre.serviceAccountNameGenevaCollector" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: Role
+  name: {{ include "azurelustre.fullname" . }}-geneva-collector
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "azurelustre.genevaTokenRbacName" . }}
+  labels:
+    app.kubernetes.io/component: geneva-mds
+    {{- include "azurelustre.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["extensions-aad-msi-token"]
+    verbs: ["get", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "azurelustre.genevaTokenRbacName" . }}
+  labels:
+    app.kubernetes.io/component: geneva-mds
+    {{- include "azurelustre.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "azurelustre.serviceAccountNameGenevaMds" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: ClusterRole
+  name: {{ include "azurelustre.genevaTokenRbacName" . }}
+  apiGroup: rbac.authorization.k8s.io
+{{- end }}
+{{- end }}
