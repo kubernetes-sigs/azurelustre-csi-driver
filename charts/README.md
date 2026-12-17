@@ -52,8 +52,8 @@ can be updated with `helm upgrade`; a legacy script installation uses
 [driver replacement](../docs/install-csi-driver.md#install-with-kubectl).
 To move an eligible legacy script installation to Helm, follow the separate
 [script-to-Helm migration](https://learn.microsoft.com/azure/aks/azure-managed-lustre-uninstall#migrate-a-legacy-script-installation-to-helm).
-The preview AKS CLI extension doesn't yet have a supported upgrade path.
-Extension upgrade support is planned for general availability (GA); see
+The preview AKS CLI extension currently doesn't have a supported upgrade path.
+See
 [extension upgrade availability](https://learn.microsoft.com/azure/aks/azure-managed-lustre-upgrade-uninstall-cli-preview#upgrade-an-aks-cli-installation-preview).
 Don't use Helm or script upgrade procedures for an extension-managed driver.
 

@@ -211,7 +211,8 @@ for source selection and custom-entrypoint options.
   - Uninstall:
 
     First follow the [safe teardown procedure](../charts/README.md#safe-teardown-procedure),
-    including data-retention decisions and completion of unmounts and backend deletion.
+    including data-retention decisions, unmounts, and deletion of any backend
+    filesystems you chose to destroy.
     Then run the uninstall script from the matching driver checkout:
 
     ```shell
