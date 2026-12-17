@@ -1,0 +1,17 @@
+{{- if include "azurelustre.genevaEnabled" . }}
+# Telemetry schedules ahead of, and is evicted after, default-priority (0) pods,
+# stays far below the CSI driver's system-*-critical classes, and never
+# preempts running pods. Kubernetes rejects changes to value and
+# preemptionPolicy, so rename the class to change either.
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: {{ include "azurelustre.genevaPriorityClassName" . }}
+  labels:
+    app.kubernetes.io/component: geneva
+    {{- include "azurelustre.labels" . | nindent 4 }}
+value: 10
+preemptionPolicy: Never
+globalDefault: false
+description: Azure Managed Lustre CSI Geneva log export; never preempts other pods.
+{{- end }}

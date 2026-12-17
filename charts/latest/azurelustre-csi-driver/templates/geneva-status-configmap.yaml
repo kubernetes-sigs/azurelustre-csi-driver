@@ -1,0 +1,16 @@
+{{- if include "azurelustre.genevaRequested" . }}
+{{- with include "azurelustre.genevaMetadataIssues" . }}
+{{- /* Records why requested telemetry stayed off; CSI is unaffected. */}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "azurelustre.fullname" $ }}-telemetry-status
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    app.kubernetes.io/component: geneva-status
+    {{- include "azurelustre.labels" $ | nindent 4 }}
+data:
+  enabled: "false"
+  reason: {{ . | quote }}
+{{- end }}
+{{- end }}
